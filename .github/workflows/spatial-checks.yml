@@ -1,0 +1,54 @@
+name: Spatial player checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, build/expo-59-mobile-tv]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spatial-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sync-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/test-sync-mux.sh
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run build
+      - name: Android debug build
+        if: runner.os == 'Linux'
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37'
+          npm --prefix example run prebuild -- --platform android --no-install
+          npm run example:android:build
+      - name: iOS simulator build
+        if: runner.os == 'macOS'
+        run: |
+          npm run example:ios:prebuild -- --no-install
+          (cd example/ios && pod install)
+          npm run example:ios:build
