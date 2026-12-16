@@ -12,6 +12,8 @@ A React native video player with built-in Mux Data and Mux Robots integrations. 
 
 ## Documentation
 
+- [Spatial video and 360° playback](docs/spatial-video.md)
+
 Full guides live in [`docs/`](https://github.com/muxinc/Mux-React-Native-Player/tree/main/docs):
 
 - [Getting Started](https://github.com/muxinc/Mux-React-Native-Player/blob/main/docs/getting-started.md)

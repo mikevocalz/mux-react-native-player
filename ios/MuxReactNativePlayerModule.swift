@@ -2,8 +2,32 @@ import ExpoModulesCore
 import UIKit
 
 public final class MuxReactNativePlayerModule: Module {
+  #if os(iOS)
+  private let spatial = MuxSpatialSessions()
+  #endif
+
   public func definition() -> ModuleDefinition {
     Name("MuxReactNativePlayer")
+
+    #if os(iOS)
+    Events("onSpatialUpdate")
+
+    AsyncFunction("openSpatialPlayer") { [weak self] (id: String, source: MuxVideoSourceRecord) throws in
+      guard let self else { throw MuxSpatialError.unavailable }
+      try self.spatial.open(id, source: source) { [weak self] payload in
+        self?.sendEvent("onSpatialUpdate", payload)
+      }
+    }.runOnQueue(.main)
+
+    AsyncFunction("spatialCommand") { [weak self] (id: String, command: String, value: Double) throws in
+      guard let self else { throw MuxSpatialError.unavailable }
+      try self.spatial.command(id, command, value)
+    }.runOnQueue(.main)
+
+    OnDestroy { [spatial] in
+      DispatchQueue.main.async { spatial.releaseAll() }
+    }
+    #endif
 
     AsyncFunction("lockFullscreenLandscape") {
       #if os(iOS)
