@@ -98,6 +98,16 @@ private final class MuxSpatialSession: NSObject, AVPlayerItemLegibleOutputPushDe
   }
 
   func start() {
+    // Headless playback can be the first media in an app. Respect a host that
+    // already configured audio, especially a simultaneous microphone session.
+    let audio = AVAudioSession.sharedInstance()
+    if audio.category == .soloAmbient {
+      do {
+        try audio.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo)
+      } catch {
+        try? audio.setCategory(.playback, mode: .moviePlayback)
+      }
+    }
     player.pause()
     player.allowsExternalPlayback = false
     MuxSpatialVideoFrames.attach(item, sourceKey: id) { [weak self] visible in
