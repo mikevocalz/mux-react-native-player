@@ -1,7 +1,9 @@
 name: Spatial player checks
 on:
-  pull_request:
+  push:
     branches: [main]
+  pull_request:
+    branches: [main, build/expo-59-mobile-tv]
   workflow_dispatch:
 
 permissions:
