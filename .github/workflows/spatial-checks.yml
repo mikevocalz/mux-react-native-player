@@ -43,7 +43,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'build-tools;37.0.0'
           npm --prefix example run prebuild -- --platform android --no-install
           npm run example:android:build
       - name: iOS simulator build
