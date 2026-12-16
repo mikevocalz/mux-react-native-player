@@ -164,7 +164,7 @@ describe('TV native configuration', () => {
     const root = require('../package.json');
     const mobile = require('../example/package.json');
     const tv = require('../example-tv/package.json');
-    expect(root.devDependencies['react-native']).toBe('npm:react-native-tvos@0.86.2-0');
+    expect(root.devDependencies['react-native']).toBe('npm:react-native-tvos@0.89.0-0');
     expect(mobile.dependencies['react-native']).toBe(root.devDependencies['react-native']);
     expect(tv.dependencies['react-native']).toBe(root.devDependencies['react-native']);
     expect(root.overrides['react-native']).toBe('$react-native');

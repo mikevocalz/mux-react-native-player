@@ -6,12 +6,19 @@
         "../src/index.ts"
       ]
     },
-    "strict": true
+    "strict": true,
+    "customConditions": [
+      "react-native",
+      "react-native-legacy-deep-imports"
+    ]
   },
   "include": [
     "**/*.ts",
     "**/*.tsx",
     ".expo/types/**/*.ts",
     "expo-env.d.ts"
+  ],
+  "files": [
+    "../node_modules/react-native/types_DEPRECATED/public/ReactNativeTVTypes.d.ts"
   ]
 }

@@ -14,34 +14,40 @@
     "start": "expo start",
     "prebuild": "expo prebuild",
     "prebuild:ios": "expo prebuild --platform ios",
-    "postinstall": "cd .. && patch-package --patch-dir example/patches --error-on-fail",
     "android:build": "cd android && ./gradlew :app:assembleDebug"
   },
   "dependencies": {
     "@mux/mux-react-native-player": "file:..",
-    "@shopify/flash-list": "2.0.2",
-    "expo": "57.0.22",
-    "expo-asset": "57.0.17",
-    "expo-constants": "57.0.18",
-    "expo-dev-client": "57.0.19",
-    "expo-linear-gradient": "57.0.2",
-    "expo-linking": "57.0.10",
-    "expo-router": "57.0.21",
-    "expo-screen-orientation": "57.0.2",
-    "expo-status-bar": "57.0.1",
+    "@shopify/flash-list": "2.3.2",
+    "expo": "59.0.2",
+    "expo-asset": "59.0.0",
+    "expo-constants": "59.0.0",
+    "expo-dev-client": "59.0.1",
+    "expo-linear-gradient": "59.0.0",
+    "expo-linking": "59.0.0",
+    "expo-router": "59.0.2",
+    "expo-screen-orientation": "59.0.0",
+    "expo-status-bar": "59.0.0",
     "promise": "^8.3.0",
-    "react": "19.2.3",
-    "react-dom": "19.2.3",
-    "react-native": "npm:react-native-tvos@0.86.2-0",
-    "react-native-reanimated": "4.5.1",
-    "react-native-safe-area-context": "~5.7.0",
-    "react-native-screens": "~4.26.0",
-    "react-native-worklets": "0.10.1"
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "react-native": "npm:react-native-tvos@0.89.0-0",
+    "react-native-reanimated": "4.8.1",
+    "react-native-safe-area-context": "5.11.1",
+    "react-native-screens": "4.31.0",
+    "react-native-worklets": "0.14.1",
+    "expo-font": "59.0.0"
   },
   "devDependencies": {
-    "@types/react": "^19.2.0",
-    "babel-preset-expo": "~57.0.11",
-    "patch-package": "8.0.1",
-    "typescript": "~6.0.3"
+    "@types/react": "19.3.4",
+    "babel-preset-expo": "59.0.2",
+    "typescript": "7.0.2"
+  },
+  "expo": {
+    "install": {
+      "exclude": [
+        "react-native"
+      ]
+    }
   }
 }

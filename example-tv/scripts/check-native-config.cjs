@@ -18,8 +18,8 @@ assert.match(manifest, /android.intent.category.LEANBACK_LAUNCHER/);
 assert.match(manifest, /android:name="android.hardware.touchscreen" android:required="false"/);
 assert.match(manifest, /android:name="android.software.leanback" android:required="true"/);
 assert.doesNotMatch(manifest, /android:screenOrientation="portrait"/);
-assert.match(read('android/build.gradle'), /com.android.tools.build:gradle:9.1.1/);
-assert.match(read('android/gradle/wrapper/gradle-wrapper.properties'), /gradle-9.3.1-bin.zip/);
+assert.match(read('android/build.gradle'), /com.android.tools.build:gradle:9.2.1/);
+assert.match(read('android/gradle/wrapper/gradle-wrapper.properties'), /gradle-9.4.1-bin.zip/);
 for (const entry of ['android.compileSdkVersion=37', 'android.newDsl=false', 'android.builtInKotlin=false', 'android.sourceset.disallowProvider=false']) {
   assert.ok(read('android/gradle.properties').includes(entry), `Missing ${entry}`);
 }

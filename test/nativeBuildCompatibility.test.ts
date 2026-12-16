@@ -24,7 +24,7 @@ end
   it('handles generated and previously pinned AGP declarations without changing other dependencies', () => {
     for (const dependency of ["classpath('com.android.tools.build:gradle')", 'classpath("com.android.tools.build:gradle:8.12.0")']) {
       const result = configureProjectGradle(`${dependency}\nclasspath('com.facebook.react:react-native-gradle-plugin')`);
-      expect(result).toContain("classpath('com.android.tools.build:gradle:9.1.1')");
+      expect(result).toContain("classpath('com.android.tools.build:gradle:9.2.1')");
       expect(result).toContain("classpath('com.facebook.react:react-native-gradle-plugin')");
       expect(configureProjectGradle(result)).toBe(result);
     }
@@ -32,7 +32,7 @@ end
 
   it('preserves wrapper settings across repeat prebuilds', () => {
     const result = configureWrapper('distributionUrl=https\\://services.gradle.org/distributions/gradle-9.0.0-all.zip\nnetworkTimeout=10000\n');
-    expect(result).toContain('gradle-9.3.1-bin.zip');
+    expect(result).toContain('gradle-9.4.1-bin.zip');
     expect(result).toContain('networkTimeout=10000');
     expect(configureWrapper(result)).toBe(result);
   });

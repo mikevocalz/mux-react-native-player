@@ -17,7 +17,11 @@
     "resolveJsonModule": true,
     "skipLibCheck": true,
     "strict": true,
-    "target": "ES2022"
+    "target": "ES2022",
+    "customConditions": [
+      "react-native",
+      "react-native-legacy-deep-imports"
+    ]
   },
   "include": [
     "src/**/*.ts",
@@ -28,5 +32,8 @@
     "node_modules",
     "test"
   ],
-  "extends": "expo/tsconfig.base"
+  "extends": "expo/tsconfig.base",
+  "files": [
+    "node_modules/react-native/types_DEPRECATED/public/ReactNativeTVTypes.d.ts"
+  ]
 }

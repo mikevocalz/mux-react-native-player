@@ -24,16 +24,20 @@ Full guides live in [`docs/`](https://github.com/muxinc/Mux-React-Native-Player/
 
 ## Requirements
 
-- This repository's workspace: Expo 57.0.22 with `react-native` aliased to `react-native-tvos@0.86.2-0`, which builds both the mobile and TV examples
+- This repository's workspace: Expo 59.0.2 and React 19.3.0 with `react-native` aliased to `react-native-tvos@0.89.0-0`, which builds both the mobile and TV examples
 - Phone and tablet apps: from 0.3.0 the package loads on upstream React Native, so they don't need that alias
 - Apple TV and Android TV apps: build with react-native-tvos, which the custom TV controls need; see the [TV support guide](docs/tv-support.md)
-- The earlier mobile-only baseline used React Native 0.86.3; see [TV validation](docs/tv-validation.md) for current evidence
+- The earlier mobile-only baseline used React Native 0.86.3; see [TV validation](docs/tv-validation.md) for historical device evidence
 - Baseline app minimums: iOS / tvOS 16.4+, Android minSdk 24+
-- Android compileSdk 37+ and AGP 9.1.1 / Gradle 9.3.1, with the [Expo 57 compatibility setup](docs/native-player-upgrade.md)
+- Android compileSdk 37+ and AGP 9.2.1 / Gradle 9.4.1
 
-The repository example includes the compatibility configuration and patches needed
-for this Android toolchain. Stock Expo 57 requires that setup before building Mux
-Player Android 1.6.0. Other Expo/React Native combinations are not verified by this baseline.
+Run `npm ci` at the repository root with Node 24. Both examples use
+`ios.useCocoaPods` to keep the Podfile integration enabled with Expo 59.
+The workspace TypeScript configuration selects the TV package's bundled
+declarations for focus and remote events. The generated React Native 0.89
+types omit those TV-specific exports. Recheck this setting on TV upgrades.
+
+See [upstream reviews](.github/UPSTREAM.md) for the fork's update procedure.
 
 ## Install
 
