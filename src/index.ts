@@ -57,3 +57,4 @@ export type {
   MuxVideoViewProps,
 } from './types';
 export type { MuxVideoViewRef } from './MuxVideoView';
+export { getMuxSpatialModule, type MuxSpatialEvent } from './spatial';

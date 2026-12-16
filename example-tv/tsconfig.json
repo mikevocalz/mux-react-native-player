@@ -6,10 +6,17 @@
       "@mux/mux-react-native-player": [
         "../src/index.ts"
       ]
-    }
+    },
+    "customConditions": [
+      "react-native",
+      "react-native-legacy-deep-imports"
+    ]
   },
   "include": [
     "**/*.ts",
     "**/*.tsx"
+  ],
+  "files": [
+    "../node_modules/react-native/types_DEPRECATED/public/ReactNativeTVTypes.d.ts"
   ]
 }

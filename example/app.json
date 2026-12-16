@@ -6,6 +6,7 @@
     "version": "0.1.0",
     "orientation": "default",
     "ios": {
+      "useCocoaPods": true,
       "bundleIdentifier": "com.mux.reactnativeplayer.example",
       "infoPlist": {
         "CFBundleDisplayName": "Mux React Native Player",

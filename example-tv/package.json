@@ -19,16 +19,24 @@
   },
   "dependencies": {
     "@mux/mux-react-native-player": "file:..",
-    "expo": "57.0.22",
-    "expo-dev-client": "57.0.19",
-    "expo-linear-gradient": "57.0.2",
-    "react": "19.2.3",
-    "react-native": "npm:react-native-tvos@0.86.2-0"
+    "expo": "59.0.2",
+    "expo-dev-client": "59.0.1",
+    "expo-linear-gradient": "59.0.0",
+    "react": "19.3.0",
+    "react-native": "npm:react-native-tvos@0.89.0-0",
+    "expo-font": "59.0.0"
   },
   "devDependencies": {
-    "@react-native-tvos/config-tv": "0.1.6",
-    "@types/react": "19.2.14",
-    "babel-preset-expo": "57.0.11",
-    "typescript": "6.0.3"
+    "@react-native-tvos/config-tv": "0.1.7",
+    "@types/react": "19.3.4",
+    "babel-preset-expo": "59.0.2",
+    "typescript": "7.0.2"
+  },
+  "expo": {
+    "install": {
+      "exclude": [
+        "react-native"
+      ]
+    }
   }
 }

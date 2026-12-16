@@ -2,12 +2,29 @@ package com.mux.reactnativeplayer
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 class MuxReactNativePlayerModule : Module() {
+  private val spatial = MuxSpatialPlayers { update -> sendEvent("onSpatialUpdate", update) }
+
   override fun definition() = ModuleDefinition {
     Name("MuxReactNativePlayer")
+    Events("onSpatialUpdate")
+
+    AsyncFunction("openSpatialPlayer") { id: String, source: MuxVideoSourceRecord ->
+      val context = requireNotNull(appContext.reactContext) { "React context unavailable" }
+      spatial.open(context, id, source)
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("spatialCommand") { id: String, command: String, value: Double ->
+      spatial.command(id, command, value)
+    }.runOnQueue(Queues.MAIN)
+
+    OnActivityEntersBackground { spatial.foreground(false) }
+    OnActivityEntersForeground { spatial.foreground(true) }
+    OnDestroy { spatial.destroy() }
 
     AsyncFunction("lockFullscreenLandscape") {
       runOnActivity { activity ->

@@ -26,17 +26,17 @@ function configurePodfile(contents) {
 function configureProjectGradle(contents) {
   const dependency = /classpath\(['"]com\.android\.tools\.build:gradle(?::[^'"]+)?['"]\)/;
   if (!dependency.test(contents)) throw new Error('Cannot find the example Android Gradle plugin dependency');
-  return contents.replace(dependency, "classpath('com.android.tools.build:gradle:9.1.1')");
+  return contents.replace(dependency, "classpath('com.android.tools.build:gradle:9.2.1')");
 }
 
 function configureWrapper(contents) {
   const distribution = /gradle-[\d.]+-(bin|all)\.zip/;
   if (!distribution.test(contents)) throw new Error('Cannot find the example Gradle wrapper distribution');
-  return contents.replace(distribution, 'gradle-9.3.1-bin.zip');
+  return contents.replace(distribution, 'gradle-9.4.1-bin.zip');
 }
 
 // Example-only host configuration. The library plugin does not migrate consumers'
-// AGP/Gradle versions. Keep this paired with both versioned patches in ../patches.
+// AGP/Gradle versions.
 function withNativeBuildCompatibility(config) {
   config = withProjectBuildGradle(config, mod => {
     mod.modResults.contents = configureProjectGradle(mod.modResults.contents);

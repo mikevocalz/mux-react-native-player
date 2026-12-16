@@ -6,6 +6,7 @@
     "version": "0.1.0",
     "orientation": "landscape",
     "ios": {
+      "useCocoaPods": true,
       "bundleIdentifier": "com.mux.reactnativeplayer.tvexample"
     },
     "android": {
