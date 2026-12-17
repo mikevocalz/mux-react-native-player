@@ -32,8 +32,8 @@ dependencies {
   implementation project(':expo-modules-core')
   // LifecycleEventListener uses the host-selected React Native (mobile or TV) artifact.
   implementation 'com.facebook.react:react-android'
-  implementation "com.mux.player:android:1.6.0"
-  // Keep UI and Now Playing controls aligned with Mux Player 1.6.0's Media3 line.
+  implementation "com.mux.player:android:1.7.0"
+  // Keep UI and Now Playing controls aligned with Mux Player 1.7.0's Media3 line.
   implementation "androidx.media3:media3-session:${safeExtGet('media3Version', '1.11.0')}"
   implementation "androidx.media3:media3-ui:${safeExtGet('media3Version', '1.11.0')}"
 }
