@@ -26,9 +26,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-26-intel]
+        # Both simulator architectures are built from a clean checkout.
+        # Separate them to bound Xcode memory use during Swift compilation.
+        include:
+          - os: ubuntu-latest
+            target: android
+          - os: macos-26-intel
+            target: arm64
+          - os: macos-26-intel
+            target: x86_64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.target == 'android' && 60 || 120 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,7 +56,10 @@ jobs:
           npm run example:android:build
       - name: iOS simulator build
         if: runner.os == 'macOS'
+        env:
+          SIMULATOR_ARCH: ${{ matrix.target }}
         run: |
           npm run example:ios:prebuild -- --no-install
           (cd example/ios && pod install)
-          npm run example:ios:build
+          npm --prefix example run ios:build -- -jobs 2 "ARCHS=$SIMULATOR_ARCH" \
+            ONLY_ACTIVE_ARCH=NO COMPILER_INDEX_STORE_ENABLE=NO
