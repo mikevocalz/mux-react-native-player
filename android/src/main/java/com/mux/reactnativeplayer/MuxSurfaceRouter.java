@@ -74,13 +74,14 @@ final class MuxSurfaceRouter<T> {
         if (previous == next) return;
         // Keep Media3 calls outside the renderer-facing lock. A transition
         // never releases a borrowed Surface or creates another decoder.
-        if (previous != null) {
-            attached.remove(session);
-            output.detach(session, previous);
-        }
+        // Set a replacement directly. Clearing the decoder output in between
+        // can strand a paused or seeking decoder on a blank surface.
         if (next != null && output.valid(next)) {
             output.attach(session, next);
             attached.put(session, next);
+        } else if (previous != null) {
+            attached.remove(session);
+            output.detach(session, previous);
         }
     }
 }

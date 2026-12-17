@@ -35,19 +35,26 @@ keytool -genkeypair -keystore smoke.p12 -alias smoke -keyalg RSA -validity 2 \
 adb install --no-incremental smoke.apk
 trap 'adb uninstall "$pkg" >/dev/null || true; rm -rf "$work"' EXIT
 adb shell wm dismiss-keyguard
-adb shell am start -W -n "$pkg/com.mux.reactnativeplayer.SurfaceSmoke" --es run "${work##*/}"
-for _ in {1..60}; do
-  adb logcat -d -v brief -s MuxSurfaceTest:I AndroidRuntime:E > result.log
-  if grep -Fq "PASS ${work##*/} 640x320" result.log; then cat result.log; exit 0; fi
-  if ! adb shell pidof "$pkg" >/dev/null; then
-    # The Activity may have finished between the log query and the process check.
+# Require three consecutive cold launches. A later success must never
+# conceal a decoder handoff failure on a previous launch.
+for attempt in 1 2 3; do
+  run="${work##*/}-$attempt"
+  adb shell am start -S -W -n "$pkg/com.mux.reactnativeplayer.SurfaceSmoke" --es run "$run"
+  passed=false
+  for _ in {1..60}; do
     adb logcat -d -v brief -s MuxSurfaceTest:I AndroidRuntime:E > result.log
-    if grep -Fq "PASS ${work##*/} 640x320" result.log; then cat result.log; exit 0; fi
-    break
+    if grep -Fq "PASS $run 640x320" result.log; then
+      grep -F "PASS $run 640x320" result.log
+      passed=true
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$passed" != true ]]; then
+    cat result.log >&2
+    pid=$(adb shell pidof "$pkg" | tr -d '\r' || true)
+    if [[ -n "$pid" ]]; then adb logcat -d --pid="$pid" -t 90 || true; fi
+    echo "Android did not complete handoff on launch $attempt." >&2
+    exit 1
   fi
-  sleep 1
 done
-cat result.log >&2
-adb logcat -d --pid="$(adb shell pidof "$pkg" | tr -d '\r')" -t 90 || true
-echo 'No completed surface handoff from the Android decoder.' >&2
-exit 1

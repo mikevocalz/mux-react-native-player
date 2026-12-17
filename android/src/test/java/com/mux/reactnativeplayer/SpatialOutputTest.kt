@@ -36,6 +36,22 @@ class SpatialOutputTest {
     assertTrue(playing)
   }
 
+  @Test fun swappingAnAttachedSurfaceDoesNotRestartOrPauseTheDecoder() {
+    val targets = mutableListOf<String?>()
+    val playEvents = mutableListOf<Boolean>()
+    val player = SpatialOutput<String>(true, { targets.add(it) }, { playEvents.add(it) })
+    player.attach("window")
+    player.request(true)
+    player.attach("second")
+    player.request(false)
+    player.attach("sphere")
+    player.detach("second")
+    assertEquals(listOf("window", "second", "sphere"), targets)
+    assertEquals(listOf(false, true, false), playEvents)
+    player.detach("sphere")
+    assertEquals(null, targets.last())
+  }
+
   @Test fun suspendPreservesIntentUntilUserPauses() {
     session.request(true)
     session.foreground(false)
