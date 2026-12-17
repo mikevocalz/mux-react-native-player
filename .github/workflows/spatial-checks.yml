@@ -28,7 +28,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # Cold simulator builds on Intel have taken 89 minutes before cleanup.
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos-') && 150 || 60 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
