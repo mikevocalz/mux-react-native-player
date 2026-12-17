@@ -54,7 +54,16 @@ jobs:
           sdkmanager --install "$image" 'emulator' 'platforms;android-36' 'build-tools;36.0.0' > "$RUNNER_TEMP/sdk.log" || {
             tail -c 2000 "$RUNNER_TEMP/sdk.log"; exit 1
           }
-          avdmanager create avd --name cinema --package "$image" --device pixel_5 --force <<< no
+          # avdmanager and the emulator can default to different user directories.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager create avd --name cinema --package "$image" --device pixel_5 --force \
+            --path "$ANDROID_AVD_HOME/cinema.avd" <<< no
+          test -s "$ANDROID_AVD_HOME/cinema.avd/config.ini"
+          if [[ ! -s "$ANDROID_AVD_HOME/cinema.ini" ]]; then
+            printf 'path=%s/cinema.avd\ntarget=android-35\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/cinema.ini"
+          fi
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx cinema
           adb start-server
           "$ANDROID_HOME/emulator/emulator" -avd cinema -no-window -no-audio -no-boot-anim \
             -no-snapshot -gpu swiftshader -accel on -cores 2 -memory 2048 \
@@ -63,12 +72,16 @@ jobs:
           cleanup() {
             if [ "$1" -ne 0 ]; then
               tail -100 "$RUNNER_TEMP/emulator.log"
-              timeout 10 adb logcat -d -t 120 || true
+              timeout 5 adb logcat -d -t 120 || true
             fi
             kill "$pid" || true
           }
           trap 'cleanup $?' EXIT
-          timeout 240 adb wait-for-device
+          for i in {1..60}; do
+            kill -0 "$pid"
+            if timeout 4 adb wait-for-device; then break; fi
+          done
+          adb get-state
           for i in {1..120}; do
             kill -0 "$pid"
             if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
