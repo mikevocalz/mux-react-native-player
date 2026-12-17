@@ -29,3 +29,12 @@ The iOS module uses MuxPlayerSwift. A native visionOS host can compile MuxSpatia
 ## Device checks
 
 Use a labeled 360 test reel with a visible horizon and a moving timecode. Verify the forward seam, eye orientation and audio sync. Pause, drag the window, switch between Flat and 360°, seek, then background and resume. Open a second player to check isolation. Close both during buffering and check for stray audio and retained surfaces. Repeat with a signed source, a live stream and a failed authorization. Record the device, OS, renderer, build type and commit for each result.
+
+## Automated playback checks
+
+[Spatial playback on virtual devices](../.github/workflows/spatial-playback.yml) runs the two native tests with a local calibration clip. The clip is a 12-second, 640 × 320 monoscopic panorama encoded as H.264 with AAC audio. The gold dot starts at the front, moves to the right and crosses the back seam at six seconds. Each second has a short tone and a matching visual cue. The tests need no Mux credentials.
+
+- On macOS with Xcode and an iPhone simulator runtime, run `bash test/device/ios/run.sh "$PWD/test/device/panorama.mp4"`. The test creates its own simulator. It checks the production AVPlayer frame producer, the dot's position in decoded frames, paused frame handoff, seeking, stale consumers and output disposal.
+- With a running Android API 35 emulator, JDK 17, Kotlin, SDK 36 and build tools 36.0.0, run `bash test/device/android/run.sh "$PWD/test/device/panorama.mp4"`. The test drives the production surface router and playback state machine using a platform decoder and two TextureViews. It checks actual pixels, pause, seek, surface replacement and release.
+
+Both tests use local media to isolate the frame and surface contracts. They do not test network delivery, the full Viro renderer, headset optics or audible sync. Use the device checklist above for those checks.

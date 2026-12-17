@@ -46,7 +46,9 @@ public final class MuxSurfaceRouterTest {
         router.reconcile("s");
         router.revoke("s", "old");
         router.reconcile("s");
-        assertEquals(Arrays.asList("s+a", "s-a", "s+b"), events);
+        assertEquals(Arrays.asList("s+a", "s+b"), events);
+        router.close("s");
+        assertEquals(Arrays.asList("s+a", "s+b", "s-b"), events);
     }
 
     @Test public void sizeChangeAndTemporaryOverrideRestorePriorOffer() {
@@ -59,8 +61,7 @@ public final class MuxSurfaceRouterTest {
         router.reconcile("s");
         router.revoke("s", "other");
         router.reconcile("s");
-        assertEquals(Arrays.asList("s+720", "s-720", "s+1080", "s-1080",
-            "s+override", "s-override", "s+1080"), events);
+        assertEquals(Arrays.asList("s+720", "s+1080", "s+override", "s+1080"), events);
     }
 
     @Test public void pendingTasksDoNotResurrectRevokedOrDestroyedSurfaces() throws Exception {

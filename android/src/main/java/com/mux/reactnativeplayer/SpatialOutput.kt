@@ -17,9 +17,11 @@ internal class SpatialOutput<T : Any>(
 
   fun attach(next: T) {
     if (released || target === next) return
+    val hadTarget = attached
     setOutput(next)
     target = next
-    reconcile()
+    // A replacement changes only where frames go, never play/pause intent.
+    if (!hadTarget) reconcile()
   }
 
   fun detach(previous: T) {
