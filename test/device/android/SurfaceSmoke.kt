@@ -22,6 +22,8 @@ class SurfaceSmoke : Activity(), MuxSurfaceRouter.Output<Surface> {
   private val key = "cinema"
   private var ready = false
   private var sought = false
+  private var pixelsSeen = 0
+  private fun trace(message: String) { Log.i("MuxSurfaceTest", message) }
   private var released = false
   private val output = SpatialOutput<Surface>(true, player::setSurface) { playing ->
     if (ready) {
@@ -43,14 +45,22 @@ class SurfaceSmoke : Activity(), MuxSurfaceRouter.Output<Surface> {
     for (view in listOf(first, second)) views.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
     setContentView(views)
     player.setOnErrorListener { _, what, extra -> error("MediaPlayer error: $what / $extra") }
-    player.setOnSeekCompleteListener { sought = true }
+    player.setOnSeekCompleteListener {
+      trace("Seek completed at ${it.currentPosition} ms")
+      sought = true
+    }
+    player.setOnInfoListener { _, what, extra ->
+      trace("MediaPlayer info $what / $extra")
+      false
+    }
     player.setOnPreparedListener {
       check(it.videoWidth == 640 && it.videoHeight == 320) { "Unexpected panorama dimensions" }
+      trace("Prepared ${it.duration} ms")
       ready = true
       output.request(true)
     }
     assets.openFd("panorama.mp4").use { player.setDataSource(it.fileDescriptor, it.startOffset, it.length) }
-    waitUntil({ first.isAvailable && second.isAvailable }) {
+    waitUntil("texture initialization", { first.isAvailable && second.isAvailable }) {
       val window = Surface(first.surfaceTexture!!)
       val sphere = Surface(second.surfaceTexture!!)
       router.offer(key, "window", window)
@@ -61,13 +71,14 @@ class SurfaceSmoke : Activity(), MuxSurfaceRouter.Output<Surface> {
   }
 
   private fun checkWindow(first: TextureView, second: TextureView, window: Surface, sphere: Surface) {
-    waitUntil({ ready && player.currentPosition >= 250 && hasPicture(first) }) {
+    waitUntil("first picture", { ready && player.currentPosition >= 250 && hasPicture(first) }) {
       output.request(false)
       val pausedAt = player.currentPosition
       main.postDelayed({
         check(!player.isPlaying && kotlin.math.abs(player.currentPosition - pausedAt) < 150) { "Pause drift" }
-        player.seekTo(6000L, MediaPlayer.SEEK_CLOSEST)
-        waitUntil({ sought && player.currentPosition in 5500..6500 }) {
+        trace("Paused at $pausedAt ms")
+        player.seekTo(6000L, MediaPlayer.SEEK_CLOSEST_SYNC)
+        waitUntil("seek", { sought }) {
           switchToSphere(second, window, sphere)
         }
       }, 400)
@@ -82,7 +93,12 @@ class SurfaceSmoke : Activity(), MuxSurfaceRouter.Output<Surface> {
     router.reconcile(key)
     check(output.attached)
     output.request(true)
-    waitUntil({ player.currentPosition >= 6300 && hasPicture(second) }) {
+    // Some platform decoders expose the new position only on resume.
+    // Require a real jump, not six seconds of uninterrupted playback.
+    val resumedAt = android.os.SystemClock.elapsedRealtime()
+    waitUntil("replacement picture", { player.currentPosition >= 6300 && hasPicture(second) }) {
+      val elapsed = android.os.SystemClock.elapsedRealtime() - resumedAt
+      check(player.currentPosition - elapsed in 4900L..6600L) { "Seek did not reach the second half" }
       router.revoke(key, "sphere")
       router.reconcile(key)
       check(!output.attached && !player.isPlaying) { "Playback survived the last revoke" }
@@ -102,11 +118,22 @@ class SurfaceSmoke : Activity(), MuxSurfaceRouter.Output<Surface> {
     val pixels = IntArray(160 * 80)
     bitmap.getPixels(pixels, 0, 160, 0, 0, 160, 80)
     bitmap.recycle()
-    return pixels.count { (it and 0xff) > 100 } >= 8
+    pixelsSeen = pixels.count { (it and 0xff) > 100 }
+    return pixelsSeen >= 8
   }
 
-  private fun waitUntil(condition: () -> Boolean, action: () -> Unit) {
-    if (condition()) action() else main.postDelayed({ waitUntil(condition, action) }, 100)
+  private fun waitUntil(stage: String, condition: () -> Boolean, action: () -> Unit) {
+    var polls = 0
+    fun poll() {
+      if (released) return
+      val done = condition()
+      if (done || polls++ % 25 == 0) {
+        val state = if (ready) "position=${player.currentPosition} playing=${player.isPlaying}" else "preparing"
+        trace("$stage done=$done $state pixels=$pixelsSeen")
+      }
+      if (done) action() else main.postDelayed({ poll() }, 100)
+    }
+    poll()
   }
 
   private fun release() {
