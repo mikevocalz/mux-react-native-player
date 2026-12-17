@@ -1,0 +1,79 @@
+name: Spatial playback on virtual devices
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'test/device/**'
+      - 'ios/MuxSpatial*'
+      - 'android/src/main/java/com/mux/reactnativeplayer/**'
+      - '.github/workflows/spatial-playback.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'test/device/**'
+      - 'ios/MuxSpatial*'
+      - 'android/src/main/java/com/mux/reactnativeplayer/**'
+      - '.github/workflows/spatial-playback.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spatial-playback-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apple:
+    name: AVPlayer frame delivery
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash test/device/ios/run.sh "$PWD/test/device/panorama.mp4"
+
+  android:
+    name: Android surface handoff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Boot API 35 and play the calibration video
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          # Give only this runner access to the hardware acceleration device.
+          sudo chown "$(id -u)" /dev/kvm
+          image='system-images;android-35;google_apis;x86_64'
+          sdkmanager --install "$image" 'emulator' 'platforms;android-36' 'build-tools;36.0.0' > "$RUNNER_TEMP/sdk.log" || {
+            tail -c 2000 "$RUNNER_TEMP/sdk.log"; exit 1
+          }
+          avdmanager create avd --name cinema --package "$image" --device pixel_5 --force <<< no
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd cinema -no-window -no-audio -no-boot-anim \
+            -no-snapshot -gpu swiftshader -accel on -cores 2 -memory 2048 \
+            > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          cleanup() {
+            if [ "$1" -ne 0 ]; then
+              tail -100 "$RUNNER_TEMP/emulator.log"
+              timeout 10 adb logcat -d -t 120 || true
+            fi
+            kill "$pid" || true
+          }
+          trap 'cleanup $?' EXIT
+          timeout 240 adb wait-for-device
+          for i in {1..120}; do
+            kill -0 "$pid"
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 2
+          done
+          [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]
+          adb shell input keyevent 82
+          bash test/device/android/run.sh "$PWD/test/device/panorama.mp4"
