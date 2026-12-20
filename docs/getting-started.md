@@ -10,26 +10,25 @@ npx expo install @mux/mux-react-native-player expo-font expo-linear-gradient
 
 ### Native player versions
 
-- iOS: [Mux Player Swift 1.8.1](https://github.com/muxinc/mux-player-swift/releases/tag/v1.8.1)
+- iOS: [Mux Player Swift 1.9.0](https://github.com/muxinc/mux-player-swift/releases/tag/v1.9.0)
   or a compatible newer 1.x release, resolved by Swift Package Manager.
-- Android: [Mux Player Android 1.6.0](https://github.com/muxinc/mux-player-android/releases/tag/v1.6.0),
+- Android: [Mux Player Android 1.7.0](https://github.com/muxinc/mux-player-android/releases/tag/v1.7.0),
   with Media3 UI and session dependencies defaulting to 1.11.0 to match the player.
   Requires Android `compileSdk` 37 or newer; the config plugin sets it to 37.
   This does not change the app's `minSdk` or `targetSdk`.
 
 Android API 37 also needs a compatible host build toolchain. Google's supported
 minimum is [Android Gradle Plugin 9.1.1 with Gradle 9.3.1 and JDK 17](https://developer.android.com/build/releases/agp-9-1-0-release-notes).
-The plugin does not upgrade the host app's AGP or Gradle wrapper. Expo SDK 57's
-default toolchain needs the [host configuration and versioned compatibility patches](native-player-upgrade.md)
-used by this repository's example before building Mux Android 1.6.0.
+The plugin leaves the host app's AGP and Gradle wrapper unchanged. This fork's
+Expo 59 examples use AGP 9.2.1 and Gradle 9.4.1. See the [workspace requirements](../README.md#requirements)
+for the React Native and TV versions.
 
 After upgrading this package, rebuild the native app. For existing iOS projects,
 run `pod install` in the app's iOS directory to refresh the Swift package requirement,
 then let Xcode resolve packages during the next build. A JavaScript reload alone
 does not update the native players.
 
-See the [native upgrade notes](native-player-upgrade.md) for host-toolchain
-requirements, example build settings, and verification limitations.
+The [Expo 57 upgrade notes](native-player-upgrade.md) record the earlier mobile baseline.
 
 ## 2. Add the config plugin
 

@@ -7,18 +7,15 @@ physical Apple TV and Android TV devices. The [TV PRD](TV-PRD.md) tracks accepta
 ## Architecture and dependency baseline
 
 The package preserves `MuxVideoView`, `MuxVideoPlayer`, and `useMuxVideoPlayer` across
-mobile and TV. iOS retains Mux Player Swift 1.8.1. tvOS uses AVPlayer and
-AVPlayerViewController with Mux Data 4.16.0 / MuxCore 5.14.0 in the resolved TV build.
-The podspec allows Mux Data >=4.13.0 and <5.0.0. Android TV retains Mux Player Android 1.6.0 /
+mobile and TV. iOS resolves Mux Player Swift from 1.9.0 up to the next major
+version. tvOS uses AVPlayer and AVPlayerViewController with Mux Data AVPlayer
+`>=4.13.0` and `<5.0.0`. Android mobile and TV use Mux Player Android 1.7.0 with
 Media3 1.11.0. Both TV platforms support selectable native or custom controls.
 
-The TV workspace targets Expo 57.0.22 with `react-native` aliased to
-`npm:react-native-tvos@0.86.2-0` and `@react-native-tvos/config-tv@0.1.6`. Expo's
-[compatibility table](https://docs.expo.dev/versions/latest/) specifies the 0.86 TV
-line for SDK 57. All workspace apps use the same fork to avoid duplicate native
-runtimes, as required by the [Expo TV guide](https://docs.expo.dev/guides/building-for-tv/).
-Mobile support must be retested after this dependency change; the previous
-[Expo 57 mobile baseline](native-player-upgrade.md) used upstream RN 0.86.3.
+The fork's examples share Expo 59.0.2 and the same React Native runtime,
+`npm:react-native-tvos@0.89.0-0`. The TV example uses
+`@react-native-tvos/config-tv@0.1.7`. The [TV validation record](tv-validation.md)
+describes the original Expo 57 build.
 
 Phone and tablet apps don't need the fork. The TV controls get `TVFocusGuideView`
 and `useTVEventHandler` from `src/tv/tvos.ts`, which substitutes a plain `View` and a

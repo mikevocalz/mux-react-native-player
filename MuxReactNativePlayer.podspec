@@ -35,7 +35,7 @@ Pod::Spec.new do |s|
       url: 'https://github.com/muxinc/mux-player-swift.git',
       requirement: {
         kind: 'upToNextMajorVersion',
-        minimumVersion: '1.8.1'
+        minimumVersion: '1.9.0'
       },
       products: ['MuxPlayerSwift']
     )
