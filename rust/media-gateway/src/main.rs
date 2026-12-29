@@ -1,6 +1,6 @@
 use axum::{
     body::Body, extract::{Path, Query, State}, http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response}, routing::get, Json, Router,
+    response::Response, routing::get, Json, Router,
 };
 use futures_util::StreamExt;
 use mux_media_core::{valid_id, Quality, Video};
