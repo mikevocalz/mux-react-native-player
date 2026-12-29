@@ -1,8 +1,8 @@
 FROM rust:1.92-bookworm AS build
 WORKDIR /build
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY rust ./rust
-RUN cargo build --release -p mux-media-gateway
+RUN cargo build --locked --release -p mux-media-gateway
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg python3 python3-venv && rm -rf /var/lib/apt/lists/* \
