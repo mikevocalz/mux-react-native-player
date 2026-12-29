@@ -58,3 +58,6 @@ export type {
 } from './types';
 export type { MuxVideoViewRef } from './MuxVideoView';
 export { getMuxSpatialModule, type MuxSpatialEvent } from './spatial';
+
+export { createYouTubeGatewayClient } from './providers/youtube';
+export type { GatewayQuality, GatewayVideo, GatewayPlayableRequest } from './providers/youtube';
