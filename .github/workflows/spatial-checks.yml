@@ -31,7 +31,7 @@ jobs:
         include:
           - os: ubuntu-latest
             target: android
-          - os: macos-26-intel
+          - os: macos-26
             target: arm64
           - os: macos-26-intel
             target: x86_64

@@ -20,3 +20,6 @@ example-tv/ios/
 example-tv/dist/
 example-tv/.env*
 !example-tv/.env.example
+
+# Rust build output
+/target/
