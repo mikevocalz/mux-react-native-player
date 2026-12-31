@@ -65,9 +65,12 @@ identity than the one it was issued for. The gateway sends the extractor's
 `User-Agent`, `Accept`, `Accept-Language` and `Sec-Fetch-Mode` with every
 upstream request; it never carries cookies or authorization.
 
-YouTube can still refuse freshly issued URLs from a network it flags
-(`upstream_denied`). The gateway does not work around that: no cookies,
-proof-of-origin tokens or alternate clients.
+YouTube can refuse the URLs it issues to one of its clients on a given
+network (`upstream_denied`) while serving another's. `MEDIA_PLAYER_CLIENT`
+names the yt-dlp YouTube client to extract with (`youtube:player_client=`);
+on the development network yt-dlp's default was refused and `tv_simply`
+(360p progressive MP4) was served. The gateway uses no cookies or
+proof-of-origin tokens.
 
 ## Signed stream URLs
 
@@ -89,7 +92,7 @@ invalidates outstanding tickets.
   It will fail if compatible combined formats are unavailable. No format fabrication.
 - Byte-range passthrough requires upstream support. No remuxed HLS, DASH, quality
   switching, sessions or retry-on-expiry yet. Each range request resolves afresh.
-- No cookies or provider bypasses. No redirects. Public HTTPS media host check.
+- No cookies. No redirects. Public HTTPS media host check.
   Production egress must additionally deny private/link-local address ranges
   (including DNS rebinding); use HTTPS, per-user auth, quotas, an inventory with
   rights provenance, and a pinned verified extractor build before deployment.

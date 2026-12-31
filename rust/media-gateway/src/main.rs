@@ -28,6 +28,9 @@ struct App {
     // The JavaScript runtime yt-dlp solves YouTube's player challenges with.
     // Without one YouTube offers no progressive formats.
     js_runtime: Option<&'static str>,
+    // `youtube:player_client=<name>` for yt-dlp, when the operator picks the
+    // YouTube client whose stream URLs their network is served.
+    player_client: Option<Arc<str>>,
 }
 type Failure = (StatusCode, Json<serde_json::Value>);
 fn error(status: StatusCode, code: &str) -> Failure {
@@ -210,13 +213,24 @@ fn approved_media_url(raw: &str) -> Option<reqwest::Url> {
     } else { None }
 }
 
+/// `MEDIA_PLAYER_CLIENT`: a yt-dlp YouTube client name, as its extractor argument.
+fn player_client(raw: Option<&str>) -> Result<Option<Arc<str>>, String> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some(name) if name.len() <= 32 && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+            Ok(Some(format!("youtube:player_client={name}").into())),
+        Some(name) => Err(format!("MEDIA_PLAYER_CLIENT must be lowercase letters and underscores, not {name:?}")),
+    }
+}
+
 // Only operator-approved IDs reach the extractor. No arbitrary URLs, cookies,
-// downloaded files, alternate clients, or challenge/DRM bypass options.
-async fn resolve(program: &str, js_runtime: Option<&str>, id: &str, settings: &StreamQuery)
-    -> Result<(reqwest::Url, HeaderMap), Failure> {
+// downloaded files, or challenge/DRM bypass options.
+async fn resolve(program: &str, js_runtime: Option<&str>, player_client: Option<&str>, id: &str,
+    settings: &StreamQuery) -> Result<(reqwest::Url, HeaderMap), Failure> {
     let url = format!("https://www.youtube.com/watch?v={id}");
     let mut args = vec!["--ignore-config"];
     if let Some(runtime) = js_runtime { args.extend(["--js-runtimes", runtime]); }
+    if let Some(client) = player_client { args.extend(["--extractor-args", client]); }
     args.extend(["--no-playlist", "--skip-download", "--dump-single-json", "--no-warnings", "-f",
         settings.quality.progressive_selector(settings.audio_only), "--", &url]);
     let bytes = run_extractor(program, &args).await?;
@@ -309,7 +323,7 @@ async fn stream(State(app): State<App>, headers: HeaderMap, Path(id): Path<Strin
     }
     let permit = app.permits.clone().try_acquire_owned()
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "stream_capacity"))?;
-    let (url, upstream) = resolve(&app.extractor, app.js_runtime, &id, &settings).await?;
+    let (url, upstream) = resolve(&app.extractor, app.js_runtime, app.player_client.as_deref(), &id, &settings).await?;
     // googlevideo serves bytes only for a
     // `range=` query parameter of at most UPSTREAM_CHUNK bytes; a Range header is
     // refused. The client's range is answered by fetching those chunks in order.
@@ -491,7 +505,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: token.into(), client,
         permits: Arc::new(Semaphore::new(4)), requests: Arc::new(Mutex::new(VecDeque::new())),
         audio_enabled: matches!(std::env::var("MEDIA_ENABLE_AUDIO_ONLY").as_deref(), Ok("true")),
-        js_runtime: js_runtime(std::env::var("MEDIA_JS_RUNTIME").ok().as_deref())? };
+        js_runtime: js_runtime(std::env::var("MEDIA_JS_RUNTIME").ok().as_deref())?,
+        player_client: player_client(std::env::var("MEDIA_PLAYER_CLIENT").ok().as_deref())? };
     let bind = std::env::var("MEDIA_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, router(app)).await?;
@@ -515,7 +530,7 @@ mod tests {
             listed: Arc::new(RwLock::new(HashMap::new())), extractor: extractor.into(),
             token: TOKEN.into(), client: reqwest::Client::new(),
             permits: Arc::new(Semaphore::new(4)), requests: Arc::new(Mutex::new(VecDeque::new())),
-            audio_enabled: false, js_runtime: None }
+            audio_enabled: false, js_runtime: None, player_client: None }
     }
 
     // A stand-in extractor that prints `output` only when called with the exact
@@ -570,17 +585,21 @@ mod tests {
     async fn resolving_names_the_js_runtime_and_keeps_the_stream_headers() {
         let path = std::env::temp_dir().join(format!("mux-gateway-resolve-{}", std::process::id()));
         let selector = Quality::default().progressive_selector(false);
-        let expected = format!("--ignore-config --js-runtimes node --no-playlist --skip-download \
+        let expected = format!("--ignore-config --js-runtimes node --extractor-args youtube:player_client=tv_simply \
+            --no-playlist --skip-download \
             --dump-single-json --no-warnings -f {selector} -- https://www.youtube.com/watch?v=aaaaaaaaaaa");
         std::fs::write(&path, format!("#!/bin/sh\n[ \"$*\" = '{expected}' ] || exit 3\n\
             echo '{{\"url\":\"https://r1.googlevideo.com/videoplayback?c=TVHTML5\",\"http_headers\":{{\"User-Agent\":\"TV\",\"Cookie\":\"x\"}}}}'\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let settings: StreamQuery = serde_json::from_value(json!({})).unwrap();
-        let (url, headers) = resolve(path.to_str().unwrap(), Some("node"), "aaaaaaaaaaa", &settings).await.unwrap();
+        let (url, headers) = resolve(path.to_str().unwrap(), Some("node"),
+            player_client(Some("tv_simply")).unwrap().as_deref(), "aaaaaaaaaaa", &settings).await.unwrap();
         assert_eq!(url.host_str(), Some("r1.googlevideo.com"));
         assert_eq!(headers.get(header::USER_AGENT).unwrap(), "TV");
         assert!(headers.get(header::COOKIE).is_none());
-        assert!(resolve(path.to_str().unwrap(), None, "aaaaaaaaaaa", &settings).await.is_err());
+        assert!(resolve(path.to_str().unwrap(), None, None, "aaaaaaaaaaa", &settings).await.is_err());
+        for bad in ["tv simply", "web;x", "TV", "a,b"] { assert!(player_client(Some(bad)).is_err(), "{bad}"); }
+        assert_eq!(player_client(None), Ok(None));
     }
 
     #[test]
