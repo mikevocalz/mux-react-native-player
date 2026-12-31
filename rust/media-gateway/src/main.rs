@@ -2,7 +2,7 @@ use axum::{
     body::Body, extract::{Path, Query, State}, http::{header, HeaderMap, StatusCode},
     response::Response, routing::get, Json, Router,
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use hmac::{Hmac, Mac};
 use mux_media_core::{playlist_id_from, valid_id, valid_playlist_id, Playlist, Quality, Video, PLAYLIST_ENTRY_LIMIT};
 use serde::Deserialize;
@@ -276,26 +276,131 @@ async fn stream(State(app): State<App>, headers: HeaderMap, Path(id): Path<Strin
     let permit = app.permits.clone().try_acquire_owned()
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "stream_capacity"))?;
     let url = resolve(&app.extractor, &id, &settings).await?;
-    let mut request = app.client.get(url);
-    if let Some(range) = headers.get(header::RANGE) {
-        let value = range.to_str().map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_range"))?;
-        if !value.starts_with("bytes=") || value.len() > 100 || value.contains(',') {
-            return Err(error(StatusCode::BAD_REQUEST, "invalid_range"));
+    // googlevideo serves bytes only for a
+    // `range=` query parameter of at most UPSTREAM_CHUNK bytes; a Range header is
+    // refused. The client's range is answered by fetching those chunks in order.
+    let (url, total) = media_length(&app.client, url).await?;
+    let requested = match headers.get(header::RANGE) {
+        Some(value) => Some(parse_range(value.to_str().unwrap_or(""))
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid_range"))?),
+        None => None,
+    };
+    let (first, last) = match requested.map(|r| r.resolve(total)) {
+        None => (0, total - 1),
+        Some(Some(span)) => span,
+        Some(None) => return Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{total}")).body(Body::empty())
+            .map_err(|_| error(StatusCode::BAD_GATEWAY, "stream_failed")),
+    };
+    let spans = chunk_spans(first, last);
+    let client = app.client.clone();
+    let fetch = move |(from, to): (u64, u64)| {
+        let client = client.clone();
+        // Appended as text: re-serializing the query would re-encode the
+        // signed parameters and void the signature.
+        let part = format!("{url}&range={from}-{to}");
+        async move {
+            let response = client.get(part).send().await.map_err(std::io::Error::other)?;
+            if !response.status().is_success() {
+                return Err(std::io::Error::other("upstream refused a chunk"));
+            }
+            Ok(response)
         }
-        request = request.header(header::RANGE, range.clone());
-    }
-    let upstream = request.send().await.map_err(|_| error(StatusCode::BAD_GATEWAY, "upstream_failed"))?;
-    let status = upstream.status();
-    if !matches!(status.as_u16(), 200 | 206 | 416) {
-        return Err(error(StatusCode::BAD_GATEWAY, "upstream_denied"));
-    }
-    let mut out = Response::builder().status(status).header(header::CACHE_CONTROL, "no-store");
-    for name in [header::CONTENT_TYPE, header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ACCEPT_RANGES] {
-        if let Some(value) = upstream.headers().get(&name) { out = out.header(name, value); }
+    };
+    // The first chunk is fetched before answering so a refusal is a clean 502.
+    let head = fetch(spans[0]).await.map_err(|_| error(StatusCode::BAD_GATEWAY, "upstream_denied"))?;
+    let content_type = head.headers().get(header::CONTENT_TYPE).cloned()
+        .unwrap_or_else(|| header::HeaderValue::from_static("video/mp4"));
+    let rest = futures_util::stream::iter(spans.into_iter().skip(1)).then(fetch);
+    let parts = futures_util::stream::once(async move { Ok(head) }).chain(rest)
+        .map_ok(|response| response.bytes_stream().map_err(std::io::Error::other))
+        .try_flatten();
+    let mut out = Response::builder()
+        .status(if requested.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
+        .header(header::CACHE_CONTROL, "no-store").header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes").header(header::CONTENT_LENGTH, last - first + 1);
+    if requested.is_some() {
+        out = out.header(header::CONTENT_RANGE, format!("bytes {first}-{last}/{total}"));
     }
     // The permit lives with the streamed body and is released on disconnect.
-    let body = upstream.bytes_stream().map(move |chunk| { let _ = &permit; chunk });
+    let body = parts.map(move |chunk| { let _ = &permit; chunk });
     out.body(Body::from_stream(body)).map_err(|_| error(StatusCode::BAD_GATEWAY, "stream_failed"))
+}
+
+/// The media's exact length: `clen` when the URL carries it, otherwise from a
+/// HEAD request. googlevideo may redirect HEAD to another of its hosts; up to
+/// three redirects are followed, each checked like the extracted URL, and the
+/// host that answered is the one streamed from.
+async fn media_length(client: &reqwest::Client, mut url: reqwest::Url) -> Result<(reqwest::Url, u64), Failure> {
+    let unavailable = || error(StatusCode::BAD_GATEWAY, "format_unavailable");
+    if let Some(n) = url.query_pairs().find(|(k, _)| k == "clen").and_then(|(_, v)| v.parse::<u64>().ok()) {
+        return if n > 0 { Ok((url, n)) } else { Err(unavailable()) };
+    }
+    for _ in 0..4 {
+        let response = client.head(url.clone()).send().await.map_err(|_| unavailable())?;
+        if response.status().is_redirection() {
+            let next = response.headers().get(header::LOCATION).and_then(|v| v.to_str().ok())
+                .and_then(|location| url.join(location).ok())
+                .and_then(|next| approved_media_url(next.as_str()))
+                .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid_upstream"))?;
+            url = next;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(error(StatusCode::BAD_GATEWAY, "upstream_denied"));
+        }
+        let n = response.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0).ok_or_else(unavailable)?;
+        return Ok((url, n));
+    }
+    Err(error(StatusCode::BAD_GATEWAY, "invalid_upstream"))
+}
+
+/// The most bytes googlevideo serves for one `range=` request.
+const UPSTREAM_CHUNK: u64 = 10 * 1024 * 1024;
+
+/// A single `bytes=` range: `a-b`, `a-` or the suffix `-n`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ByteRange { From(u64, Option<u64>), Suffix(u64) }
+
+impl ByteRange {
+    /// The inclusive span within `total` bytes, or None when unsatisfiable.
+    fn resolve(self, total: u64) -> Option<(u64, u64)> {
+        match self {
+            Self::From(first, _) if first >= total => None,
+            Self::From(first, last) => Some((first, last.map_or(total - 1, |l| l.min(total - 1)))),
+            Self::Suffix(0) => None,
+            Self::Suffix(n) => Some((total.saturating_sub(n), total - 1)),
+        }
+    }
+}
+
+fn parse_range(value: &str) -> Option<ByteRange> {
+    let spec = value.strip_prefix("bytes=")?;
+    if value.len() > 100 || spec.contains(',') { return None; }
+    let (a, b) = spec.trim().split_once('-')?;
+    let number = |t: &str| (!t.is_empty() && t.bytes().all(|c| c.is_ascii_digit())).then(|| t.parse::<u64>().ok()).flatten();
+    match (a.is_empty(), b.is_empty()) {
+        (true, false) => Some(ByteRange::Suffix(number(b)?)),
+        (false, true) => Some(ByteRange::From(number(a)?, None)),
+        (false, false) => {
+            let (first, last) = (number(a)?, number(b)?);
+            (first <= last).then_some(ByteRange::From(first, Some(last)))
+        }
+        (true, true) => None,
+    }
+}
+
+/// `first..=last` split into consecutive spans of at most UPSTREAM_CHUNK bytes.
+fn chunk_spans(first: u64, last: u64) -> Vec<(u64, u64)> {
+    let mut spans = Vec::new();
+    let mut from = first;
+    while from <= last {
+        let to = last.min(from + UPSTREAM_CHUNK - 1);
+        spans.push((from, to));
+        from = to + 1;
+    }
+    spans
 }
 
 fn router(app: App) -> Router {
@@ -432,6 +537,31 @@ mod tests {
         let bytes = serde_json::to_vec(&json!({"title": "Long", "entries": entries})).unwrap();
         assert_eq!(parse_playlist(LIST, &bytes).unwrap().entries.len(), PLAYLIST_ENTRY_LIMIT);
         assert!(parse_playlist(LIST, b"not json").is_err());
+    }
+
+    #[test]
+    fn byte_ranges_parse_and_resolve() {
+        assert_eq!(parse_range("bytes=0-"), Some(ByteRange::From(0, None)));
+        assert_eq!(parse_range("bytes=5-9"), Some(ByteRange::From(5, Some(9))));
+        assert_eq!(parse_range("bytes=-500"), Some(ByteRange::Suffix(500)));
+        for bad in ["bytes=9-5", "bytes=-", "bytes=0-1,4-5", "items=0-1", "bytes=a-b", "bytes=+1-2"] {
+            assert_eq!(parse_range(bad), None, "{bad}");
+        }
+        assert_eq!(ByteRange::From(0, None).resolve(100), Some((0, 99)));
+        assert_eq!(ByteRange::From(90, Some(500)).resolve(100), Some((90, 99)));
+        assert_eq!(ByteRange::From(100, None).resolve(100), None);
+        assert_eq!(ByteRange::Suffix(30).resolve(100), Some((70, 99)));
+        assert_eq!(ByteRange::Suffix(300).resolve(100), Some((0, 99)));
+    }
+
+    #[test]
+    fn spans_cover_the_range_in_upstream_sized_chunks() {
+        let spans = chunk_spans(5, 2 * UPSTREAM_CHUNK + 10);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0], (5, UPSTREAM_CHUNK + 4));
+        assert_eq!(spans[2].1, 2 * UPSTREAM_CHUNK + 10);
+        assert!(spans.windows(2).all(|w| w[1].0 == w[0].1 + 1 && w[0].1 - w[0].0 + 1 == UPSTREAM_CHUNK));
+        assert_eq!(chunk_spans(7, 7), vec![(7, 7)]);
     }
 
     #[test]
