@@ -3,16 +3,23 @@ use axum::{
     response::Response, routing::get, Json, Router,
 };
 use futures_util::StreamExt;
-use mux_media_core::{valid_id, Quality, Video};
+use hmac::{Hmac, Mac};
+use mux_media_core::{playlist_id_from, valid_id, valid_playlist_id, Playlist, Quality, Video, PLAYLIST_ENTRY_LIMIT};
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::{HashMap, VecDeque}, process::Stdio, sync::Arc, time::{Duration, Instant}};
+use sha2::Sha256;
+use std::{collections::{HashMap, HashSet, VecDeque}, process::Stdio, sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use subtle::ConstantTimeEq;
-use tokio::{io::AsyncReadExt, process::Command, sync::{Mutex, Semaphore}};
+use tokio::{io::AsyncReadExt, process::Command, sync::{Mutex, RwLock, Semaphore}};
 
 #[derive(Clone)]
 struct App {
     catalog: Arc<HashMap<String, Video>>,
+    // Operator-approved playlists. Listing one admits its entries for /video and /stream.
+    playlists: Arc<HashSet<String>>,
+    listed: Arc<RwLock<HashMap<String, Vec<Video>>>>,
+    extractor: Arc<str>,
     token: Arc<str>,
     client: reqwest::Client,
     permits: Arc<Semaphore>,
@@ -24,13 +31,62 @@ fn error(status: StatusCode, code: &str) -> Failure {
     (status, Json(json!({"error": {"code": code}})))
 }
 
+/// How long a signed stream path stays valid. Players re-request ranges while
+/// they play, so it covers a long video, but it is bound to one video and format.
+const TICKET_TTL_SECS: u64 = 4 * 60 * 60;
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 impl App {
+    fn ticket_mac(&self, id: &str, settings: &StreamQuery, expires: u64) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes()).expect("HMAC accepts any key length");
+        mac.update(format!("v1\n{id}\n{}\n{}\n{expires}", settings.quality.as_str(), settings.audio_only).as_bytes());
+        mac
+    }
+
+    // A stream path for players that cannot send headers. The bearer token never enters the URL.
+    fn ticket_path(&self, id: &str, settings: &StreamQuery, now: u64) -> String {
+        let expires = now + TICKET_TTL_SECS;
+        let signature: String = self.ticket_mac(id, settings, expires).finalize().into_bytes()
+            .iter().map(|b| format!("{b:02x}")).collect();
+        format!("/stream/{id}?quality={}&audio_only={}&expires={expires}&signature={signature}",
+            settings.quality.as_str(), settings.audio_only)
+    }
+
+    fn ticket_valid(&self, id: &str, settings: &StreamQuery, now: u64) -> bool {
+        let (Some(expires), Some(signature)) = (settings.expires, settings.signature.as_deref()) else { return false };
+        if expires <= now || expires > now + TICKET_TTL_SECS || signature.len() != 64 {
+            return false;
+        }
+        let Some(bytes) = (0..64).step_by(2)
+            .map(|i| signature.get(i..i + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+            .collect::<Option<Vec<u8>>>() else { return false };
+        self.ticket_mac(id, settings, expires).verify_slice(&bytes).is_ok()
+    }
+
     async fn authorize(&self, headers: &HeaderMap) -> Result<(), Failure> {
         let actual = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok())
             .and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("");
         if !bool::from(actual.as_bytes().ct_eq(self.token.as_bytes())) {
             return Err(error(StatusCode::UNAUTHORIZED, "unauthorized"));
         }
+        self.take_quota().await
+    }
+
+    // Stream requests carry either the bearer header or a valid ticket; both count against the quota.
+    async fn authorize_stream(&self, headers: &HeaderMap, id: &str, settings: &StreamQuery) -> Result<(), Failure> {
+        if headers.contains_key(header::AUTHORIZATION) {
+            return self.authorize(headers).await;
+        }
+        if !valid_id(id) || !self.ticket_valid(id, settings, unix_now()) {
+            return Err(error(StatusCode::UNAUTHORIZED, "unauthorized"));
+        }
+        self.take_quota().await
+    }
+
+    async fn take_quota(&self) -> Result<(), Failure> {
         let mut requests = self.requests.lock().await;
         let now = Instant::now();
         while requests.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
@@ -43,11 +99,15 @@ impl App {
         Ok(())
     }
 
-    fn lookup(&self, id: &str) -> Result<&Video, Failure> {
+    async fn lookup(&self, id: &str) -> Result<Video, Failure> {
         if !valid_id(id) {
             return Err(error(StatusCode::BAD_REQUEST, "invalid_video_id"));
         }
-        self.catalog.get(id).ok_or_else(|| error(StatusCode::NOT_FOUND, "not_in_authorized_catalog"))
+        if let Some(video) = self.catalog.get(id) {
+            return Ok(video.clone());
+        }
+        self.listed.read().await.values().flatten().find(|v| v.id == id).cloned()
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "not_in_authorized_catalog"))
     }
 }
 
@@ -57,6 +117,8 @@ struct Search { q: String }
 struct StreamQuery {
     #[serde(default)] quality: Quality,
     #[serde(default)] audio_only: bool,
+    expires: Option<u64>,
+    signature: Option<String>,
 }
 
 async fn health() -> Json<serde_json::Value> { Json(json!({"ok": true})) }
@@ -79,7 +141,30 @@ async fn search(State(app): State<App>, headers: HeaderMap, Query(query): Query<
 async fn video(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>)
     -> Result<Json<Video>, Failure> {
     app.authorize(&headers).await?;
-    Ok(Json(app.lookup(&id)?.clone()))
+    Ok(Json(app.lookup(&id).await?))
+}
+
+// Bounded extractor run: fixed arguments, 25 s timeout, 2 MiB output cap, no stdin/stderr.
+async fn run_extractor(program: &str, args: &[&str]) -> Result<Vec<u8>, Failure> {
+    let mut child = Command::new(program).args(args)
+        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).kill_on_drop(true)
+        .spawn().map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "extractor_unavailable"))?;
+    let stdout = child.stdout.take().ok_or_else(|| error(StatusCode::BAD_GATEWAY, "extractor_failed"))?;
+    let mut bytes = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(25), async {
+        stdout.take(2_097_153).read_to_end(&mut bytes).await?;
+        if bytes.len() > 2_097_152 {
+            return Err(std::io::Error::other("extractor output limit"));
+        }
+        child.wait().await
+    }).await;
+    match result {
+        Ok(Ok(status)) if status.success() => Ok(bytes),
+        _ => {
+            let _ = child.kill().await;
+            Err(error(StatusCode::BAD_GATEWAY, "extractor_failed_or_restricted"))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -97,44 +182,100 @@ fn approved_media_url(raw: &str) -> Option<reqwest::Url> {
 
 // Only operator-approved IDs reach the extractor. No arbitrary URLs, cookies,
 // downloaded files, alternate clients, or challenge/DRM bypass options.
-async fn resolve(id: &str, settings: &StreamQuery) -> Result<reqwest::Url, Failure> {
+async fn resolve(program: &str, id: &str, settings: &StreamQuery) -> Result<reqwest::Url, Failure> {
     let url = format!("https://www.youtube.com/watch?v={id}");
-    let mut child = Command::new("yt-dlp")
-        .args(["--ignore-config", "--no-playlist", "--skip-download", "--dump-single-json",
-            "--no-warnings", "-f", settings.quality.progressive_selector(settings.audio_only), "--", &url])
-        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).kill_on_drop(true)
-        .spawn().map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "extractor_unavailable"))?;
-    let stdout = child.stdout.take().ok_or_else(|| error(StatusCode::BAD_GATEWAY, "extractor_failed"))?;
-    let mut bytes = Vec::new();
-    let result = tokio::time::timeout(Duration::from_secs(25), async {
-        stdout.take(2_097_153).read_to_end(&mut bytes).await?;
-        if bytes.len() > 2_097_152 {
-            return Err(std::io::Error::other("extractor output limit"));
-        }
-        child.wait().await
-    }).await;
-    match result {
-        Ok(Ok(status)) if status.success() => {},
-        _ => {
-            let _ = child.kill().await;
-            return Err(error(StatusCode::BAD_GATEWAY, "extractor_failed_or_restricted"));
-        }
-    }
+    let bytes = run_extractor(program, &["--ignore-config", "--no-playlist", "--skip-download",
+        "--dump-single-json", "--no-warnings", "-f",
+        settings.quality.progressive_selector(settings.audio_only), "--", &url]).await?;
     let data: Extraction = serde_json::from_slice(&bytes)
         .map_err(|_| error(StatusCode::BAD_GATEWAY, "format_unavailable"))?;
     approved_media_url(&data.url).ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid_upstream"))
 }
 
+#[derive(Deserialize)]
+struct FlatThumbnail { url: String }
+#[derive(Deserialize)]
+struct FlatEntry {
+    id: Option<String>,
+    title: Option<String>,
+    channel: Option<String>,
+    uploader: Option<String>,
+    duration: Option<f64>,
+    #[serde(default)] thumbnails: Vec<FlatThumbnail>,
+}
+#[derive(Deserialize)]
+struct FlatPlaylist {
+    title: Option<String>,
+    #[serde(default)] entries: Vec<FlatEntry>,
+}
+
+fn approved_thumbnail(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    (url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        && (host == "i.ytimg.com" || host.ends_with(".ytimg.com"))).then(|| url.to_string())
+}
+
+// Keeps entries with a valid video ID, once each, in playlist order, up to the limit.
+fn parse_playlist(id: &str, bytes: &[u8]) -> Result<Playlist, Failure> {
+    let flat: FlatPlaylist = serde_json::from_slice(bytes)
+        .map_err(|_| error(StatusCode::BAD_GATEWAY, "playlist_unavailable"))?;
+    let mut seen = HashSet::new();
+    let entries = flat.entries.into_iter().filter_map(|entry| {
+        let video_id = entry.id.filter(|v| valid_id(v))?;
+        seen.insert(video_id.clone()).then(|| Video {
+            title: entry.title.unwrap_or_default(),
+            channel: entry.channel.or(entry.uploader).unwrap_or_default(),
+            duration: entry.duration.filter(|d| d.is_finite() && *d >= 0.0).map(|d| d.round() as u64),
+            thumbnail: entry.thumbnails.iter().rev().find_map(|t| approved_thumbnail(&t.url)),
+            description: None,
+            id: video_id,
+        })
+    }).take(PLAYLIST_ENTRY_LIMIT).collect();
+    Ok(Playlist { id: id.to_owned(), title: flat.title.unwrap_or_default(), entries })
+}
+
+async fn playlist(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>)
+    -> Result<Json<Playlist>, Failure> {
+    app.authorize(&headers).await?;
+    if !valid_playlist_id(&id) {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid_playlist_id"));
+    }
+    if !app.playlists.contains(&id) {
+        return Err(error(StatusCode::NOT_FOUND, "playlist_not_approved"));
+    }
+    let _permit = app.permits.clone().try_acquire_owned()
+        .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "stream_capacity"))?;
+    let url = format!("https://www.youtube.com/playlist?list={id}");
+    let items = format!("1:{PLAYLIST_ENTRY_LIMIT}");
+    let bytes = run_extractor(&app.extractor, &["--ignore-config", "--flat-playlist", "--skip-download",
+        "--dump-single-json", "--no-warnings", "--playlist-items", &items, "--", &url]).await?;
+    let listing = parse_playlist(&id, &bytes)?;
+    app.listed.write().await.insert(id, listing.entries.clone());
+    Ok(Json(listing))
+}
+
+async fn ticket(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>,
+    Query(settings): Query<StreamQuery>) -> Result<Json<serde_json::Value>, Failure> {
+    app.authorize(&headers).await?;
+    app.lookup(&id).await?;
+    if settings.audio_only && !app.audio_enabled {
+        return Err(error(StatusCode::FORBIDDEN, "audio_only_disabled"));
+    }
+    let now = unix_now();
+    Ok(Json(json!({"path": app.ticket_path(&id, &settings, now), "expires": now + TICKET_TTL_SECS})))
+}
+
 async fn stream(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>,
     Query(settings): Query<StreamQuery>) -> Result<Response, Failure> {
-    app.authorize(&headers).await?;
-    app.lookup(&id)?;
+    app.authorize_stream(&headers, &id, &settings).await?;
+    app.lookup(&id).await?;
     if settings.audio_only && !app.audio_enabled {
         return Err(error(StatusCode::FORBIDDEN, "audio_only_disabled"));
     }
     let permit = app.permits.clone().try_acquire_owned()
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "stream_capacity"))?;
-    let url = resolve(&id, &settings).await?;
+    let url = resolve(&app.extractor, &id, &settings).await?;
     let mut request = app.client.get(url);
     if let Some(range) = headers.get(header::RANGE) {
         let value = range.to_str().map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_range"))?;
@@ -159,7 +300,35 @@ async fn stream(State(app): State<App>, headers: HeaderMap, Path(id): Path<Strin
 
 fn router(app: App) -> Router {
     Router::new().route("/health", get(health)).route("/search", get(search))
-        .route("/video/{id}", get(video)).route("/stream/{id}", get(stream).head(|| async { StatusCode::METHOD_NOT_ALLOWED })).with_state(app)
+        .route("/video/{id}", get(video)).route("/playlist/{id}", get(playlist))
+        .route("/ticket/{id}", get(ticket))
+        .route("/stream/{id}", get(stream).head(|| async { StatusCode::METHOD_NOT_ALLOWED })).with_state(app)
+}
+
+fn load_catalog(bytes: &[u8]) -> Result<HashMap<String, Video>, Box<dyn std::error::Error>> {
+    let videos: Vec<Video> = serde_json::from_slice(bytes)?;
+    let mut catalog = HashMap::new();
+    for video in videos {
+        if !valid_id(&video.id) || catalog.insert(video.id.clone(), video).is_some() {
+            return Err("invalid or duplicate catalog entry".into());
+        }
+    }
+    Ok(catalog)
+}
+
+fn load_playlists(bytes: &[u8]) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
+    // Each entry is a playlist ID or its youtube.com link.
+    let ids: Vec<String> = serde_json::from_slice(bytes)?;
+    let mut playlists = HashSet::new();
+    for entry in ids {
+        let Some(id) = playlist_id_from(&entry) else {
+            return Err("invalid approved playlist".into());
+        };
+        if !playlists.insert(id) {
+            return Err("invalid or duplicate approved playlist".into());
+        }
+    }
+    Ok(playlists)
 }
 
 #[tokio::main]
@@ -167,17 +336,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = std::env::var("MEDIA_GATEWAY_TOKEN")?;
     if token.len() < 32 { return Err("MEDIA_GATEWAY_TOKEN requires at least 32 characters".into()); }
     let path = std::env::var("MEDIA_CATALOG").unwrap_or_else(|_| "catalog.json".into());
-    let videos: Vec<Video> = serde_json::from_slice(&tokio::fs::read(path).await?)?;
-    let mut catalog = HashMap::new();
-    for video in videos {
-        if !valid_id(&video.id) || catalog.insert(video.id.clone(), video).is_some() {
-            return Err("invalid or duplicate catalog entry".into());
-        }
-    }
+    let catalog = load_catalog(&tokio::fs::read(path).await?)?;
+    let playlists = match std::env::var("MEDIA_PLAYLISTS") {
+        Ok(path) => load_playlists(&tokio::fs::read(path).await?)?,
+        Err(_) => HashSet::new(),
+    };
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(30))
         .no_proxy().build()?;
-    let app = App { catalog: Arc::new(catalog), token: token.into(), client,
+    let app = App { catalog: Arc::new(catalog), playlists: Arc::new(playlists),
+        listed: Arc::new(RwLock::new(HashMap::new())),
+        extractor: std::env::var("MEDIA_EXTRACTOR").unwrap_or_else(|_| "yt-dlp".into()).into(),
+        token: token.into(), client,
         permits: Arc::new(Semaphore::new(4)), requests: Arc::new(Mutex::new(VecDeque::new())),
         audio_enabled: matches!(std::env::var("MEDIA_ENABLE_AUDIO_ONLY").as_deref(), Ok("true")) };
     let bind = std::env::var("MEDIA_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
@@ -189,6 +359,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use std::os::unix::fs::PermissionsExt;
+    use tower::ServiceExt;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    const LIST: &str = "PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf";
+
+    fn app(extractor: &str, playlists: &[&str]) -> App {
+        App { catalog: Arc::new(HashMap::new()),
+            playlists: Arc::new(playlists.iter().map(|p| p.to_string()).collect()),
+            listed: Arc::new(RwLock::new(HashMap::new())), extractor: extractor.into(),
+            token: TOKEN.into(), client: reqwest::Client::new(),
+            permits: Arc::new(Semaphore::new(4)), requests: Arc::new(Mutex::new(VecDeque::new())),
+            audio_enabled: false }
+    }
+
+    // A stand-in extractor that prints `output` only when called with the exact
+    // flat-playlist arguments for LIST, and exits with `code`.
+    fn fake_extractor(name: &str, output: &str, code: i32) -> String {
+        let path = std::env::temp_dir().join(format!("mux-gateway-{name}-{}", std::process::id()));
+        let expected = format!("--ignore-config --flat-playlist --skip-download --dump-single-json \
+            --no-warnings --playlist-items 1:{PLAYLIST_ENTRY_LIMIT} -- https://www.youtube.com/playlist?list={LIST}");
+        std::fs::write(&path, format!("#!/bin/sh\n[ \"$*\" = '{expected}' ] || exit 3\ncat <<'JSON'\n{output}\nJSON\nexit {code}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    async fn get(app: &App, path: &str, token: Option<&str>) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::get(path);
+        if let Some(token) = token { request = request.header(header::AUTHORIZATION, format!("Bearer {token}")); }
+        let response = router(app.clone()).oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    const LISTING: &str = r#"{"id":"PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf","title":"Approved list","entries":[
+        {"id":"aaaaaaaaaaa","title":"One","channel":"Owner","duration":61.6,
+         "thumbnails":[{"url":"https://i.ytimg.com/vi/aaaaaaaaaaa/hq.jpg"},{"url":"https://evil.test/x.jpg"}]},
+        {"id":"--help","title":"Injected"},
+        {"id":"aaaaaaaaaaa","title":"Duplicate"},
+        {"id":"bbbbbbbbbbb","title":"Two","uploader":"Uploader","duration":null},
+        {"title":"No id"}]}"#;
+
     #[test]
     fn only_https_googlevideo_urls_accepted() {
         assert!(approved_media_url("https://r1.googlevideo.com/path").is_some());
@@ -197,5 +412,106 @@ mod tests {
             "https://r1.googlevideo.com:444/path"] {
             assert!(approved_media_url(url).is_none(), "{url}");
         }
+    }
+
+    #[test]
+    fn playlist_listing_keeps_valid_unique_entries_in_order() {
+        let list = parse_playlist(LIST, LISTING.as_bytes()).unwrap();
+        assert_eq!(list.title, "Approved list");
+        let ids: Vec<_> = list.entries.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, ["aaaaaaaaaaa", "bbbbbbbbbbb"]);
+        assert_eq!(list.entries[0].duration, Some(62));
+        assert_eq!(list.entries[0].thumbnail.as_deref(), Some("https://i.ytimg.com/vi/aaaaaaaaaaa/hq.jpg"));
+        assert_eq!(list.entries[1].channel, "Uploader");
+        assert_eq!(list.entries[1].thumbnail, None);
+    }
+
+    #[test]
+    fn playlist_listing_is_capped() {
+        let entries: Vec<_> = (0..PLAYLIST_ENTRY_LIMIT + 5).map(|n| json!({"id": format!("v{n:010}")})).collect();
+        let bytes = serde_json::to_vec(&json!({"title": "Long", "entries": entries})).unwrap();
+        assert_eq!(parse_playlist(LIST, &bytes).unwrap().entries.len(), PLAYLIST_ENTRY_LIMIT);
+        assert!(parse_playlist(LIST, b"not json").is_err());
+    }
+
+    #[test]
+    fn approved_playlists_file_is_strict() {
+        assert_eq!(load_playlists(format!("[\"{LIST}\"]").as_bytes()).unwrap().len(), 1);
+        assert!(load_playlists(format!("[\"{LIST}\",\"{LIST}\"]").as_bytes()).is_err());
+        assert!(load_playlists(b"[\"LLabcdefghijklmnop\"]").is_err());
+        let link = format!("[\"https://youtube.com/playlist?list={LIST}&si=abc\"]");
+        assert!(load_playlists(link.as_bytes()).unwrap().contains(LIST));
+        assert!(load_playlists(format!("[\"{LIST}\",\"https://www.youtube.com/playlist?list={LIST}\"]").as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn playlist_route_requires_auth_valid_id_and_approval() {
+        let app = app("/nonexistent/extractor", &[LIST]);
+        assert_eq!(get(&app, &format!("/playlist/{LIST}"), None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(get(&app, &format!("/playlist/{LIST}"), Some("wrong")).await.0, StatusCode::UNAUTHORIZED);
+        let (status, body) = get(&app, "/playlist/LLabcdefghijklmnop", Some(TOKEN)).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_playlist_id")));
+        let (status, body) = get(&app, "/playlist/PLnotApprovedButValid", Some(TOKEN)).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::NOT_FOUND, Some("playlist_not_approved")));
+        let (status, body) = get(&app, &format!("/playlist/{LIST}"), Some(TOKEN)).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("extractor_unavailable")));
+    }
+
+    #[tokio::test]
+    async fn listing_an_approved_playlist_admits_its_entries() {
+        let app = app(&fake_extractor("ok", LISTING, 0), &[LIST]);
+        assert_eq!(get(&app, "/video/aaaaaaaaaaa", Some(TOKEN)).await.0, StatusCode::NOT_FOUND);
+        let (status, body) = get(&app, &format!("/playlist/{LIST}"), Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"], LIST);
+        assert_eq!(body["entries"].as_array().unwrap().len(), 2);
+        let (status, body) = get(&app, "/video/bbbbbbbbbbb", Some(TOKEN)).await;
+        assert_eq!((status, body["title"].as_str()), (StatusCode::OK, Some("Two")));
+        assert_eq!(get(&app, "/video/ccccccccccc", Some(TOKEN)).await.0, StatusCode::NOT_FOUND);
+        let (status, body) = get(&app, "/stream/bbbbbbbbbbb?audio_only=true", Some(TOKEN)).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("audio_only_disabled")));
+    }
+
+    #[tokio::test]
+    async fn tickets_authorize_one_video_and_format_until_they_expire() {
+        let app = app(&fake_extractor("ticket", LISTING, 0), &[LIST]);
+        assert_eq!(get(&app, "/ticket/bbbbbbbbbbb", Some(TOKEN)).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(get(&app, &format!("/playlist/{LIST}"), Some(TOKEN)).await.0, StatusCode::OK);
+        assert_eq!(get(&app, "/ticket/bbbbbbbbbbb", None).await.0, StatusCode::UNAUTHORIZED);
+        let (status, body) = get(&app, "/ticket/bbbbbbbbbbb?quality=720", Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        let path = body["path"].as_str().unwrap();
+        assert!(path.starts_with("/stream/bbbbbbbbbbb?quality=720&audio_only=false&expires="), "{path}");
+        assert!(!path.contains(TOKEN));
+
+        let query = |raw: &str| -> StreamQuery {
+            serde_urlencoded::from_str(raw.split_once('?').unwrap().1).unwrap()
+        };
+        let now = unix_now();
+        let signed = query(path);
+        assert!(app.ticket_valid("bbbbbbbbbbb", &signed, now));
+        assert!(!app.ticket_valid("aaaaaaaaaaa", &signed, now));
+        assert!(!app.ticket_valid("bbbbbbbbbbb", &signed, now + TICKET_TTL_SECS + 1));
+        assert!(!app.ticket_valid("bbbbbbbbbbb", &query(&path.replace("quality=720", "quality=1080")), now));
+        assert!(!app.ticket_valid("bbbbbbbbbbb", &query(&path.replace("audio_only=false", "audio_only=true")), now));
+        let forged = format!("{}{}", &path[..path.len() - 1], if path.ends_with('0') { '1' } else { '0' });
+        assert!(!app.ticket_valid("bbbbbbbbbbb", &query(&forged), now));
+        let other_key = App { token: "fedcba9876543210fedcba9876543210".into(), ..app.clone() };
+        assert!(!other_key.ticket_valid("bbbbbbbbbbb", &signed, now));
+
+        // Without a ticket or header the stream is refused before extraction.
+        assert_eq!(get(&app, "/stream/bbbbbbbbbbb", None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(get(&app, &forged.replace("bbbbbbbbbbb", "aaaaaaaaaaa"), None).await.0, StatusCode::UNAUTHORIZED);
+        // A valid ticket passes auth and reaches the extractor, which here only serves the playlist call.
+        let (status, body) = get(&app, path, None).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("extractor_failed_or_restricted")));
+    }
+
+    #[tokio::test]
+    async fn failed_extraction_is_a_gateway_error_and_admits_nothing() {
+        let app = app(&fake_extractor("fail", LISTING, 1), &[LIST]);
+        let (status, body) = get(&app, &format!("/playlist/{LIST}"), Some(TOKEN)).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("extractor_failed_or_restricted")));
+        assert_eq!(get(&app, "/video/aaaaaaaaaaa", Some(TOKEN)).await.0, StatusCode::NOT_FOUND);
     }
 }

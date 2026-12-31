@@ -8,6 +8,7 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./catalog.json:/config/catalog.json:ro
+      - ./playlists.json:/config/playlists.json:ro
     read_only: true
     tmpfs:
       - /tmp:size=64m

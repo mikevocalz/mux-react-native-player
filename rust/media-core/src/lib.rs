@@ -10,8 +10,48 @@ pub struct Video {
     pub description: Option<String>,
 }
 
+fn id_bytes(id: &str) -> bool {
+    id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 pub fn valid_id(id: &str) -> bool {
-    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    id.len() == 11 && id_bytes(id)
+}
+
+/// Most entries a playlist listing returns; later entries are not admitted.
+pub const PLAYLIST_ENTRY_LIMIT: usize = 200;
+
+/// Public playlist kinds only: user playlists (PL), channel uploads (UU),
+/// album playlists (OL) and mixes (RD). Account-bound lists such as liked
+/// videos (LL) or watch later (WL) are refused.
+pub fn valid_playlist_id(id: &str) -> bool {
+    (13..=64).contains(&id.len())
+        && ["PL", "UU", "OL", "RD"].iter().any(|prefix| id.starts_with(prefix))
+        && id_bytes(id)
+}
+
+/// The playlist ID in a bare ID or an https youtube.com link with `list=`,
+/// such as a share link; its other parameters (`si=`, `index=`) are ignored.
+pub fn playlist_id_from(input: &str) -> Option<String> {
+    let raw = input.trim();
+    if valid_playlist_id(raw) {
+        return Some(raw.to_string());
+    }
+    let rest = raw.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if !["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"].contains(&host) {
+        return None;
+    }
+    let query = path.split_once('?')?.1.split('#').next()?;
+    let list = query.split('&').find_map(|pair| pair.strip_prefix("list="))?;
+    valid_playlist_id(list).then(|| list.to_string())
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Playlist {
+    pub id: String,
+    pub title: String,
+    pub entries: Vec<Video>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -30,6 +70,17 @@ pub enum Quality {
 }
 
 impl Quality {
+    /// The query value this quality deserializes from.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::P360 => "360",
+            Self::P480 => "480",
+            Self::P720 => "720",
+            Self::P1080 => "1080",
+        }
+    }
+
     // A single compatible progressive stream, never separate audio/video URLs.
     pub fn progressive_selector(self, audio_only: bool) -> &'static str {
         if audio_only {
@@ -56,9 +107,42 @@ mod tests {
         assert!(valid_id("a_B-cD12345"));
     }
     #[test]
+    fn reads_playlist_ids_from_links() {
+        let id = "PLlpcXC1Zp24ZElBgg2yAtSHADJlLJRk8G";
+        assert_eq!(playlist_id_from(id).as_deref(), Some(id));
+        assert_eq!(
+            playlist_id_from(&format!("https://youtube.com/playlist?list={id}&si=JUPKjBG_fsGieQGV")).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            playlist_id_from(&format!("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list={id}#t=3")).as_deref(),
+            Some(id)
+        );
+        assert_eq!(playlist_id_from(&format!("http://youtube.com/playlist?list={id}")), None);
+        assert_eq!(playlist_id_from(&format!("https://youtube.com.evil.example/playlist?list={id}")), None);
+        assert_eq!(playlist_id_from("https://youtube.com/playlist?list=LLabcdefghijklmnop"), None);
+        assert_eq!(playlist_id_from("https://youtube.com/playlist"), None);
+    }
+
+    #[test]
+    fn accepts_public_playlist_ids_only() {
+        for good in ["PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf", "UUBR8-60-B28hp2BmDPdntcQ",
+            "OLAK5uy_kXn0dN6x4bVf6Z8cJ0d9xQb1vW2Yt3Rk5", "RDdQw4w9WgXcQ"] {
+            assert!(valid_playlist_id(good), "{good}");
+        }
+        for bad in ["LLabcdefghijklmnop", "WLabcdefghijklmnop", "PLshort", "PLabc/def/ghijkl",
+            "PLabcdefghijk lmn", "PLabcdefghijké", "--flat-playlist", "https://youtube.com/playlist?list=PLabcdefghijk",
+            &format!("PL{}", "a".repeat(63))] {
+            assert!(!valid_playlist_id(bad), "{bad}");
+        }
+        assert!(valid_playlist_id(&format!("PL{}", "a".repeat(62))));
+    }
+    #[test]
     fn selectors_are_fixed_and_progressive() {
         assert!(Quality::P720.progressive_selector(false).contains("height<=720"));
         assert!(!Quality::Auto.progressive_selector(false).contains('+'));
         assert_eq!(Quality::Auto.progressive_selector(true), "bestaudio[ext=m4a]");
+        assert_eq!(Quality::P1080.as_str(), "1080");
+        assert_eq!(Quality::Auto.as_str(), "auto");
     }
 }

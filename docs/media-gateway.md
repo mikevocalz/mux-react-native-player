@@ -18,6 +18,7 @@ From this repository root:
     cd rust/media-gateway
     cp .env.example .env
     cp catalog.example.json catalog.json
+    cp playlists.example.json playlists.json
     # Replace the example secret with a random value; populate only authorized videos.
     docker compose up --build
 
@@ -33,6 +34,34 @@ for media with suitable rights.
 
 The sample ID is intentionally not in the catalog; the last two requests return
 404 until an authorized entry is supplied. Use GET for range validation. Do not test live media until authorization is verified.
+
+## Approved playlists
+
+`MEDIA_PLAYLISTS` names a JSON array of playlist IDs the operator has approved
+(public kinds only: `PL`, `UU`, `OL`, `RD`; 13 to 64 characters of
+`[A-Za-z0-9_-]`). Account-bound lists such as liked videos (`LL`) or watch
+later (`WL`) are refused at startup. The same rights rule applies: approve a
+playlist only when every video in it may be accessed and streamed this way.
+
+    curl -H "Authorization: Bearer $MEDIA_GATEWAY_TOKEN" http://localhost:8080/playlist/PLxxxxxxxxxxxxxxxx
+
+`GET /playlist/{id}` runs `yt-dlp --flat-playlist` for an approved ID (first
+200 entries, same timeout, output cap and concurrency permits as streaming) and
+returns `{id, title, entries: [video]}`. Listing admits those entries to
+`/video/{id}`, `/ticket/{id}` and `/stream/{id}` until the gateway restarts or
+the playlist is listed again; list the playlist before streaming its entries.
+Unknown, invalid and unapproved IDs fail with 400 or 404 before any process runs.
+
+## Signed stream URLs
+
+Some players (for example Viro's `ViroVideo`) take a URL and cannot send an
+`Authorization` header. `GET /ticket/{id}?quality=auto&audio_only=false`
+(bearer-authenticated, catalog or admitted IDs only) returns
+`{path, expires}`: a `/stream/{id}` path with an HMAC-SHA256 signature keyed by
+`MEDIA_GATEWAY_TOKEN`, bound to the video ID, quality and audio flag, valid for
+4 hours. The bearer token never appears in a URL. Signed requests still count
+against the request quota and stream concurrency limit. Rotating the token
+invalidates outstanding tickets.
 
 ## Scope and limitations
 
