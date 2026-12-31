@@ -25,6 +25,9 @@ struct App {
     permits: Arc<Semaphore>,
     requests: Arc<Mutex<VecDeque<Instant>>>,
     audio_enabled: bool,
+    // The JavaScript runtime yt-dlp solves YouTube's player challenges with.
+    // Without one YouTube offers no progressive formats.
+    js_runtime: Option<&'static str>,
 }
 type Failure = (StatusCode, Json<serde_json::Value>);
 fn error(status: StatusCode, code: &str) -> Failure {
@@ -168,7 +171,34 @@ async fn run_extractor(program: &str, args: &[&str]) -> Result<Vec<u8>, Failure>
 }
 
 #[derive(Deserialize)]
-struct Extraction { url: String }
+struct Extraction {
+    url: String,
+    #[serde(default)] http_headers: HashMap<String, String>,
+}
+
+/// Request headers the extractor's stream URL was issued for. googlevideo
+/// refuses a signed URL fetched with another client's User-Agent; only these
+/// descriptive headers are carried over, never cookies or authorization.
+fn upstream_headers(extracted: &HashMap<String, String>) -> HeaderMap {
+    const CARRIED: [header::HeaderName; 4] = [header::USER_AGENT, header::ACCEPT,
+        header::ACCEPT_LANGUAGE, header::HeaderName::from_static("sec-fetch-mode")];
+    let mut out = HeaderMap::new();
+    for (name, value) in extracted {
+        let Ok(name) = header::HeaderName::try_from(name.as_str()) else { continue };
+        let Ok(value) = header::HeaderValue::from_str(value) else { continue };
+        if CARRIED.contains(&name) { out.insert(name, value); }
+    }
+    out
+}
+
+/// `MEDIA_JS_RUNTIME`: one of the runtimes yt-dlp supports, or unset.
+fn js_runtime(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some(name) => ["deno", "node", "bun", "quickjs"].into_iter().find(|&r| r == name)
+            .map(Some).ok_or_else(|| format!("MEDIA_JS_RUNTIME must be deno, node, bun or quickjs, not {name:?}")),
+    }
+}
 
 fn approved_media_url(raw: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(raw).ok()?;
@@ -182,14 +212,18 @@ fn approved_media_url(raw: &str) -> Option<reqwest::Url> {
 
 // Only operator-approved IDs reach the extractor. No arbitrary URLs, cookies,
 // downloaded files, alternate clients, or challenge/DRM bypass options.
-async fn resolve(program: &str, id: &str, settings: &StreamQuery) -> Result<reqwest::Url, Failure> {
+async fn resolve(program: &str, js_runtime: Option<&str>, id: &str, settings: &StreamQuery)
+    -> Result<(reqwest::Url, HeaderMap), Failure> {
     let url = format!("https://www.youtube.com/watch?v={id}");
-    let bytes = run_extractor(program, &["--ignore-config", "--no-playlist", "--skip-download",
-        "--dump-single-json", "--no-warnings", "-f",
-        settings.quality.progressive_selector(settings.audio_only), "--", &url]).await?;
+    let mut args = vec!["--ignore-config"];
+    if let Some(runtime) = js_runtime { args.extend(["--js-runtimes", runtime]); }
+    args.extend(["--no-playlist", "--skip-download", "--dump-single-json", "--no-warnings", "-f",
+        settings.quality.progressive_selector(settings.audio_only), "--", &url]);
+    let bytes = run_extractor(program, &args).await?;
     let data: Extraction = serde_json::from_slice(&bytes)
         .map_err(|_| error(StatusCode::BAD_GATEWAY, "format_unavailable"))?;
-    approved_media_url(&data.url).ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid_upstream"))
+    let media = approved_media_url(&data.url).ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid_upstream"))?;
+    Ok((media, upstream_headers(&data.http_headers)))
 }
 
 #[derive(Deserialize)]
@@ -275,11 +309,11 @@ async fn stream(State(app): State<App>, headers: HeaderMap, Path(id): Path<Strin
     }
     let permit = app.permits.clone().try_acquire_owned()
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "stream_capacity"))?;
-    let url = resolve(&app.extractor, &id, &settings).await?;
+    let (url, upstream) = resolve(&app.extractor, app.js_runtime, &id, &settings).await?;
     // googlevideo serves bytes only for a
     // `range=` query parameter of at most UPSTREAM_CHUNK bytes; a Range header is
     // refused. The client's range is answered by fetching those chunks in order.
-    let (url, total) = media_length(&app.client, url).await?;
+    let (url, total) = media_length(&app.client, &upstream, url).await?;
     let requested = match headers.get(header::RANGE) {
         Some(value) => Some(parse_range(value.to_str().unwrap_or(""))
             .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid_range"))?),
@@ -296,11 +330,12 @@ async fn stream(State(app): State<App>, headers: HeaderMap, Path(id): Path<Strin
     let client = app.client.clone();
     let fetch = move |(from, to): (u64, u64)| {
         let client = client.clone();
+        let upstream = upstream.clone();
         // Appended as text: re-serializing the query would re-encode the
         // signed parameters and void the signature.
         let part = format!("{url}&range={from}-{to}");
         async move {
-            let response = client.get(part).send().await.map_err(std::io::Error::other)?;
+            let response = client.get(part).headers(upstream).send().await.map_err(std::io::Error::other)?;
             if !response.status().is_success() {
                 return Err(std::io::Error::other("upstream refused a chunk"));
             }
@@ -331,13 +366,14 @@ async fn stream(State(app): State<App>, headers: HeaderMap, Path(id): Path<Strin
 /// HEAD request. googlevideo may redirect HEAD to another of its hosts; up to
 /// three redirects are followed, each checked like the extracted URL, and the
 /// host that answered is the one streamed from.
-async fn media_length(client: &reqwest::Client, mut url: reqwest::Url) -> Result<(reqwest::Url, u64), Failure> {
+async fn media_length(client: &reqwest::Client, upstream: &HeaderMap, mut url: reqwest::Url)
+    -> Result<(reqwest::Url, u64), Failure> {
     let unavailable = || error(StatusCode::BAD_GATEWAY, "format_unavailable");
     if let Some(n) = url.query_pairs().find(|(k, _)| k == "clen").and_then(|(_, v)| v.parse::<u64>().ok()) {
         return if n > 0 { Ok((url, n)) } else { Err(unavailable()) };
     }
     for _ in 0..4 {
-        let response = client.head(url.clone()).send().await.map_err(|_| unavailable())?;
+        let response = client.head(url.clone()).headers(upstream.clone()).send().await.map_err(|_| unavailable())?;
         if response.status().is_redirection() {
             let next = response.headers().get(header::LOCATION).and_then(|v| v.to_str().ok())
                 .and_then(|location| url.join(location).ok())
@@ -454,7 +490,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         extractor: std::env::var("MEDIA_EXTRACTOR").unwrap_or_else(|_| "yt-dlp".into()).into(),
         token: token.into(), client,
         permits: Arc::new(Semaphore::new(4)), requests: Arc::new(Mutex::new(VecDeque::new())),
-        audio_enabled: matches!(std::env::var("MEDIA_ENABLE_AUDIO_ONLY").as_deref(), Ok("true")) };
+        audio_enabled: matches!(std::env::var("MEDIA_ENABLE_AUDIO_ONLY").as_deref(), Ok("true")),
+        js_runtime: js_runtime(std::env::var("MEDIA_JS_RUNTIME").ok().as_deref())? };
     let bind = std::env::var("MEDIA_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, router(app)).await?;
@@ -478,7 +515,7 @@ mod tests {
             listed: Arc::new(RwLock::new(HashMap::new())), extractor: extractor.into(),
             token: TOKEN.into(), client: reqwest::Client::new(),
             permits: Arc::new(Semaphore::new(4)), requests: Arc::new(Mutex::new(VecDeque::new())),
-            audio_enabled: false }
+            audio_enabled: false, js_runtime: None }
     }
 
     // A stand-in extractor that prints `output` only when called with the exact
@@ -508,6 +545,43 @@ mod tests {
         {"id":"aaaaaaaaaaa","title":"Duplicate"},
         {"id":"bbbbbbbbbbb","title":"Two","uploader":"Uploader","duration":null},
         {"title":"No id"}]}"#;
+
+    #[test]
+    fn only_descriptive_extractor_headers_reach_googlevideo() {
+        let extracted: HashMap<String, String> = [("User-Agent", "Mozilla/5.0 (TV)"),
+            ("Accept-Language", "en-us"), ("Sec-Fetch-Mode", "navigate"), ("Cookie", "SID=secret"),
+            ("Authorization", "Bearer x"), ("Host", "evil.test"), ("Accept", "bad\nvalue")]
+            .into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        let carried = upstream_headers(&extracted);
+        assert_eq!(carried.get(header::USER_AGENT).unwrap(), "Mozilla/5.0 (TV)");
+        assert_eq!(carried.get(header::ACCEPT_LANGUAGE).unwrap(), "en-us");
+        assert_eq!(carried.get("sec-fetch-mode").unwrap(), "navigate");
+        assert_eq!(carried.len(), 3);
+    }
+
+    #[test]
+    fn js_runtime_is_one_yt_dlp_supports() {
+        assert_eq!(js_runtime(None), Ok(None));
+        assert_eq!(js_runtime(Some("node")), Ok(Some("node")));
+        for bad in ["python", "node --exec", "--remote-components"] { assert!(js_runtime(Some(bad)).is_err(), "{bad}"); }
+    }
+
+    #[tokio::test]
+    async fn resolving_names_the_js_runtime_and_keeps_the_stream_headers() {
+        let path = std::env::temp_dir().join(format!("mux-gateway-resolve-{}", std::process::id()));
+        let selector = Quality::default().progressive_selector(false);
+        let expected = format!("--ignore-config --js-runtimes node --no-playlist --skip-download \
+            --dump-single-json --no-warnings -f {selector} -- https://www.youtube.com/watch?v=aaaaaaaaaaa");
+        std::fs::write(&path, format!("#!/bin/sh\n[ \"$*\" = '{expected}' ] || exit 3\n\
+            echo '{{\"url\":\"https://r1.googlevideo.com/videoplayback?c=TVHTML5\",\"http_headers\":{{\"User-Agent\":\"TV\",\"Cookie\":\"x\"}}}}'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let settings: StreamQuery = serde_json::from_value(json!({})).unwrap();
+        let (url, headers) = resolve(path.to_str().unwrap(), Some("node"), "aaaaaaaaaaa", &settings).await.unwrap();
+        assert_eq!(url.host_str(), Some("r1.googlevideo.com"));
+        assert_eq!(headers.get(header::USER_AGENT).unwrap(), "TV");
+        assert!(headers.get(header::COOKIE).is_none());
+        assert!(resolve(path.to_str().unwrap(), None, "aaaaaaaaaaa", &settings).await.is_err());
+    }
 
     #[test]
     fn only_https_googlevideo_urls_accepted() {

@@ -52,6 +52,23 @@ returns `{id, title, entries: [video]}`. Listing admits those entries to
 the playlist is listed again; list the playlist before streaming its entries.
 Unknown, invalid and unapproved IDs fail with 400 or 404 before any process runs.
 
+## Extractor runtime and upstream headers
+
+yt-dlp needs a JavaScript runtime to read YouTube's player; without one
+YouTube offers it no progressive (picture and sound in one file) formats and
+streams fail with `format_unavailable`. Install `yt-dlp[default]` (it bundles
+the challenge solver, so nothing is downloaded at run time) plus deno, node,
+bun or quickjs, and name it in `MEDIA_JS_RUNTIME`.
+
+googlevideo refuses a signed media URL fetched with a different client
+identity than the one it was issued for. The gateway sends the extractor's
+`User-Agent`, `Accept`, `Accept-Language` and `Sec-Fetch-Mode` with every
+upstream request; it never carries cookies or authorization.
+
+YouTube can still refuse freshly issued URLs from a network it flags
+(`upstream_denied`). The gateway does not work around that: no cookies,
+proof-of-origin tokens or alternate clients.
+
 ## Signed stream URLs
 
 Some players (for example Viro's `ViroVideo`) take a URL and cannot send an
