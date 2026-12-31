@@ -72,6 +72,25 @@ on the development network yt-dlp's default was refused and `tv_simply`
 (360p progressive MP4) was served. The gateway uses no cookies or
 proof-of-origin tokens.
 
+## 1080p through a DASH manifest
+
+YouTube's single files with picture and sound stop at 360p. Higher
+resolutions come as a picture file and a sound file. `GET
+/ticket/{id}?quality=1080&dash=true` returns a signed
+`/dash/{id}/manifest.mpd` path. The manifest is a static on-demand MPD naming
+two signed `/stream/{id}?track=video|audio` paths, with each file's
+initialization and index byte ranges read from its `sidx` box; a DASH player
+(ExoPlayer, so `ViroVideo`) fetches both by range. `quality=auto` means 1080p
+here. The tracks' tickets expire with the manifest's.
+
+`MEDIA_PLAYER_CLIENT` takes a comma-separated list. On the development
+network `tv_simply,visionos` gave the 360p file from the first client and the
+1080p pair from the second.
+
+Extractions are reused for 20 minutes per video and format, because a DASH
+player asks for a range every few seconds. A refused upstream request drops
+the cached extraction. The request quota is 600 a minute for the same reason.
+
 ## Signed stream URLs
 
 Some players (for example Viro's `ViroVideo`) take a URL and cannot send an

@@ -81,17 +81,28 @@ impl Quality {
         }
     }
 
-    // A single compatible progressive stream, never separate audio/video URLs.
+    // A single compatible progressive stream served over plain HTTPS.
     pub fn progressive_selector(self, audio_only: bool) -> &'static str {
         if audio_only {
-            return "bestaudio[ext=m4a]";
+            return "bestaudio[ext=m4a][protocol=https]";
         }
         match self {
-            Self::Auto => "best[ext=mp4][vcodec^=avc1][acodec^=mp4a]",
-            Self::P360 => "best[ext=mp4][vcodec^=avc1][acodec^=mp4a][height<=360]",
-            Self::P480 => "best[ext=mp4][vcodec^=avc1][acodec^=mp4a][height<=480]",
-            Self::P720 => "best[ext=mp4][vcodec^=avc1][acodec^=mp4a][height<=720]",
-            Self::P1080 => "best[ext=mp4][vcodec^=avc1][acodec^=mp4a][height<=1080]",
+            Self::Auto => "best[ext=mp4][vcodec^=avc1][acodec^=mp4a][protocol=https]",
+            Self::P360 => "best[ext=mp4][vcodec^=avc1][acodec^=mp4a][protocol=https][height<=360]",
+            Self::P480 => "best[ext=mp4][vcodec^=avc1][acodec^=mp4a][protocol=https][height<=480]",
+            Self::P720 => "best[ext=mp4][vcodec^=avc1][acodec^=mp4a][protocol=https][height<=720]",
+            Self::P1080 => "best[ext=mp4][vcodec^=avc1][acodec^=mp4a][protocol=https][height<=1080]",
+        }
+    }
+
+    /// An AVC video file plus an AAC audio file, for a DASH manifest. `Auto` is 1080p.
+    pub fn adaptive_selector(self) -> &'static str {
+        match self {
+            Self::P360 => "bestvideo[ext=mp4][vcodec^=avc1][protocol=https][height<=360]+bestaudio[ext=m4a][protocol=https]",
+            Self::P480 => "bestvideo[ext=mp4][vcodec^=avc1][protocol=https][height<=480]+bestaudio[ext=m4a][protocol=https]",
+            Self::P720 => "bestvideo[ext=mp4][vcodec^=avc1][protocol=https][height<=720]+bestaudio[ext=m4a][protocol=https]",
+            Self::Auto | Self::P1080 =>
+                "bestvideo[ext=mp4][vcodec^=avc1][protocol=https][height<=1080]+bestaudio[ext=m4a][protocol=https]",
         }
     }
 }
@@ -141,7 +152,15 @@ mod tests {
     fn selectors_are_fixed_and_progressive() {
         assert!(Quality::P720.progressive_selector(false).contains("height<=720"));
         assert!(!Quality::Auto.progressive_selector(false).contains('+'));
-        assert_eq!(Quality::Auto.progressive_selector(true), "bestaudio[ext=m4a]");
+        assert_eq!(Quality::Auto.progressive_selector(true), "bestaudio[ext=m4a][protocol=https]");
+        for quality in [Quality::Auto, Quality::P360, Quality::P480, Quality::P720, Quality::P1080] {
+            assert!(quality.progressive_selector(false).contains("[protocol=https]"));
+            let pair = quality.adaptive_selector();
+            assert_eq!(pair.matches("[protocol=https]").count(), 2, "{pair}");
+            assert_eq!(pair.matches('+').count(), 1, "{pair}");
+        }
+        assert!(Quality::Auto.adaptive_selector().contains("height<=1080"));
+        assert!(Quality::P480.adaptive_selector().contains("height<=480"));
         assert_eq!(Quality::P1080.as_str(), "1080");
         assert_eq!(Quality::Auto.as_str(), "auto");
     }

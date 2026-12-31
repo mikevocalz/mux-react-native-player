@@ -31,7 +31,11 @@ struct App {
     // `youtube:player_client=<name>` for yt-dlp, when the operator picks the
     // YouTube client whose stream URLs their network is served.
     player_client: Option<Arc<str>>,
+    // Extractions by (video, selector). A DASH player asks for many ranges of
+    // the same files; running the extractor for each would stall playback.
+    resolved: Arc<Mutex<Resolved>>,
 }
+type Resolved = HashMap<(String, &'static str), (Instant, Arc<Vec<Source>>)>;
 type Failure = (StatusCode, Json<serde_json::Value>);
 fn error(status: StatusCode, code: &str) -> Failure {
     (status, Json(json!({"error": {"code": code}})))
@@ -48,17 +52,21 @@ fn unix_now() -> u64 {
 impl App {
     fn ticket_mac(&self, id: &str, settings: &StreamQuery, expires: u64) -> Hmac<Sha256> {
         let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes()).expect("HMAC accepts any key length");
-        mac.update(format!("v1\n{id}\n{}\n{}\n{expires}", settings.quality.as_str(), settings.audio_only).as_bytes());
+        mac.update(format!("v2\n{id}\n{}\n{}\n{}\n{expires}", settings.quality.as_str(), settings.audio_only,
+            settings.track.as_str()).as_bytes());
         mac
     }
 
     // A stream path for players that cannot send headers. The bearer token never enters the URL.
     fn ticket_path(&self, id: &str, settings: &StreamQuery, now: u64) -> String {
-        let expires = now + TICKET_TTL_SECS;
+        self.signed_path("/stream", id, settings, now + TICKET_TTL_SECS)
+    }
+
+    fn signed_path(&self, prefix: &str, id: &str, settings: &StreamQuery, expires: u64) -> String {
         let signature: String = self.ticket_mac(id, settings, expires).finalize().into_bytes()
             .iter().map(|b| format!("{b:02x}")).collect();
-        format!("/stream/{id}?quality={}&audio_only={}&expires={expires}&signature={signature}",
-            settings.quality.as_str(), settings.audio_only)
+        format!("{prefix}/{id}?quality={}&audio_only={}&track={}&expires={expires}&signature={signature}",
+            settings.quality.as_str(), settings.audio_only, settings.track.as_str())
     }
 
     fn ticket_valid(&self, id: &str, settings: &StreamQuery, now: u64) -> bool {
@@ -98,7 +106,8 @@ impl App {
         while requests.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
             requests.pop_front();
         }
-        if requests.len() >= 60 {
+        // A DASH player asks for one range per few seconds of each track.
+        if requests.len() >= 600 {
             return Err(error(StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
         }
         requests.push_back(now);
@@ -119,10 +128,35 @@ impl App {
 
 #[derive(Deserialize)]
 struct Search { q: String }
+/// Which file of a video a stream path serves.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Track {
+    /// One file with picture and sound.
+    #[default]
+    Muxed,
+    /// The picture file of a DASH pair.
+    Video,
+    /// The sound file of a DASH pair.
+    Audio,
+}
+impl Track {
+    fn as_str(self) -> &'static str {
+        match self { Self::Muxed => "muxed", Self::Video => "video", Self::Audio => "audio" }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct TicketQuery {
+    /// Ask for a DASH manifest path (separate picture and sound files) instead of one file.
+    #[serde(default)] dash: bool,
+}
+
 #[derive(Deserialize, Default)]
 struct StreamQuery {
     #[serde(default)] quality: Quality,
     #[serde(default)] audio_only: bool,
+    #[serde(default)] track: Track,
     expires: Option<u64>,
     signature: Option<String>,
 }
@@ -174,9 +208,42 @@ async fn run_extractor(program: &str, args: &[&str]) -> Result<Vec<u8>, Failure>
 }
 
 #[derive(Deserialize)]
-struct Extraction {
+struct Format {
     url: String,
     #[serde(default)] http_headers: HashMap<String, String>,
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    tbr: Option<f64>,
+    asr: Option<u32>,
+}
+#[derive(Deserialize)]
+struct Extraction {
+    url: Option<String>,
+    #[serde(default)] http_headers: HashMap<String, String>,
+    requested_formats: Option<Vec<Format>>,
+    duration: Option<f64>,
+}
+
+/// One upstream file: where it is, the headers its URL was issued for, and
+/// what a DASH manifest says about it.
+#[derive(Debug)]
+struct Source {
+    url: reqwest::Url,
+    headers: HeaderMap,
+    codec: String,
+    width: u32,
+    height: u32,
+    bandwidth: u64,
+    sample_rate: u32,
+    duration: f64,
+}
+
+/// A codec string safe to place in a manifest attribute, such as `avc1.640028`.
+fn codec(raw: Option<&str>) -> Option<String> {
+    raw.filter(|c| !c.is_empty() && *c != "none" && c.len() <= 32
+        && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')).map(str::to_owned)
 }
 
 /// Request headers the extractor's stream URL was issued for. googlevideo
@@ -217,27 +284,147 @@ fn approved_media_url(raw: &str) -> Option<reqwest::Url> {
 fn player_client(raw: Option<&str>) -> Result<Option<Arc<str>>, String> {
     match raw {
         None | Some("") => Ok(None),
-        Some(name) if name.len() <= 32 && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+        Some(name) if name.len() <= 64 && name.split(',').all(|part| !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')) =>
             Ok(Some(format!("youtube:player_client={name}").into())),
-        Some(name) => Err(format!("MEDIA_PLAYER_CLIENT must be lowercase letters and underscores, not {name:?}")),
+        Some(name) => Err(format!("MEDIA_PLAYER_CLIENT must be comma-separated names of lowercase letters and underscores, not {name:?}")),
     }
 }
 
 // Only operator-approved IDs reach the extractor. No arbitrary URLs, cookies,
 // downloaded files, or challenge/DRM bypass options.
-async fn resolve(program: &str, js_runtime: Option<&str>, player_client: Option<&str>, id: &str,
-    settings: &StreamQuery) -> Result<(reqwest::Url, HeaderMap), Failure> {
+async fn extract(program: &str, js_runtime: Option<&str>, player_client: Option<&str>, id: &str,
+    selector: &str) -> Result<Vec<Source>, Failure> {
     let url = format!("https://www.youtube.com/watch?v={id}");
     let mut args = vec!["--ignore-config"];
     if let Some(runtime) = js_runtime { args.extend(["--js-runtimes", runtime]); }
     if let Some(client) = player_client { args.extend(["--extractor-args", client]); }
     args.extend(["--no-playlist", "--skip-download", "--dump-single-json", "--no-warnings", "-f",
-        settings.quality.progressive_selector(settings.audio_only), "--", &url]);
+        selector, "--", &url]);
     let bytes = run_extractor(program, &args).await?;
-    let data: Extraction = serde_json::from_slice(&bytes)
-        .map_err(|_| error(StatusCode::BAD_GATEWAY, "format_unavailable"))?;
-    let media = approved_media_url(&data.url).ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid_upstream"))?;
-    Ok((media, upstream_headers(&data.http_headers)))
+    let unavailable = || error(StatusCode::BAD_GATEWAY, "format_unavailable");
+    let data: Extraction = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+    let duration = data.duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
+    let formats = match (data.requested_formats, data.url) {
+        (Some(formats), _) => formats,
+        (None, Some(url)) => vec![Format { url, http_headers: data.http_headers, vcodec: None,
+            acodec: None, width: None, height: None, tbr: None, asr: None }],
+        (None, None) => return Err(unavailable()),
+    };
+    formats.into_iter().map(|f| {
+        let url = approved_media_url(&f.url).ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid_upstream"))?;
+        Ok(Source { url, headers: upstream_headers(&f.http_headers),
+            codec: codec(f.vcodec.as_deref()).or_else(|| codec(f.acodec.as_deref())).unwrap_or_default(),
+            width: f.width.unwrap_or(0), height: f.height.unwrap_or(0),
+            bandwidth: (f.tbr.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0) * 1000.0) as u64,
+            sample_rate: f.asr.unwrap_or(0), duration })
+    }).collect()
+}
+
+/// How long an extraction is reused. googlevideo URLs stay valid for hours.
+const RESOLVED_TTL: Duration = Duration::from_secs(20 * 60);
+const RESOLVED_LIMIT: usize = 64;
+
+impl App {
+    async fn resolve(&self, id: &str, selector: &'static str) -> Result<Arc<Vec<Source>>, Failure> {
+        let key = (id.to_owned(), selector);
+        let mut resolved = self.resolved.lock().await;
+        if let Some((at, sources)) = resolved.get(&key) {
+            if at.elapsed() < RESOLVED_TTL { return Ok(sources.clone()); }
+        }
+        // Held across the extraction so concurrent ranges of one video run it once.
+        let sources = Arc::new(extract(&self.extractor, self.js_runtime, self.player_client.as_deref(),
+            id, selector).await?);
+        resolved.retain(|_, (at, _)| at.elapsed() < RESOLVED_TTL);
+        if resolved.len() >= RESOLVED_LIMIT { resolved.clear(); }
+        resolved.insert(key, (Instant::now(), sources.clone()));
+        Ok(sources)
+    }
+
+    async fn forget(&self, id: &str, selector: &'static str) {
+        self.resolved.lock().await.remove(&(id.to_owned(), selector));
+    }
+
+    /// The upstream file a stream path names, and the selector it came from.
+    async fn source(&self, id: &str, settings: &StreamQuery) -> Result<(Arc<Vec<Source>>, usize, &'static str), Failure> {
+        let (selector, index) = match settings.track {
+            Track::Muxed => (settings.quality.progressive_selector(settings.audio_only), 0),
+            Track::Video => (settings.quality.adaptive_selector(), 0),
+            Track::Audio => (settings.quality.adaptive_selector(), 1),
+        };
+        let sources = self.resolve(id, selector).await?;
+        if index >= sources.len() || (settings.track != Track::Muxed && sources.len() != 2) {
+            return Err(error(StatusCode::BAD_GATEWAY, "format_unavailable"));
+        }
+        Ok((sources, index, selector))
+    }
+}
+
+/// The byte ranges of an on-demand DASH file's initialization and segment
+/// index: everything before its `sidx` box, and that box.
+fn index_ranges(head: &[u8]) -> Option<((u64, u64), (u64, u64))> {
+    let mut at = 0usize;
+    while at + 8 <= head.len() {
+        let size = u32::from_be_bytes(head[at..at + 4].try_into().ok()?) as usize;
+        if size < 8 { return None; }
+        if &head[at + 4..at + 8] == b"sidx" {
+            return (at > 0).then(|| ((0, at as u64 - 1), (at as u64, (at + size) as u64 - 1)));
+        }
+        at = at.checked_add(size)?;
+    }
+    None
+}
+
+/// A static on-demand manifest for one picture file and one sound file, each
+/// addressed by a signed stream path the player fetches by range.
+fn manifest(video: &Source, audio: &Source, video_path: &str, audio_path: &str,
+    video_ranges: ((u64, u64), (u64, u64)), audio_ranges: ((u64, u64), (u64, u64))) -> String {
+    let escape = |path: &str| path.replace('&', "&amp;");
+    let base = |path: &str, (init, index): ((u64, u64), (u64, u64))| format!(
+        "<BaseURL>{}</BaseURL><SegmentBase indexRange=\"{}-{}\"><Initialization range=\"{}-{}\"/></SegmentBase>",
+        escape(path), index.0, index.1, init.0, init.1);
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+        <MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" \
+        profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\" minBufferTime=\"PT1.5S\" \
+        mediaPresentationDuration=\"PT{:.3}S\"><Period>\
+        <AdaptationSet mimeType=\"video/mp4\" subsegmentAlignment=\"true\">\
+        <Representation id=\"video\" codecs=\"{}\" bandwidth=\"{}\" width=\"{}\" height=\"{}\">{}</Representation>\
+        </AdaptationSet>\
+        <AdaptationSet mimeType=\"audio/mp4\" subsegmentAlignment=\"true\">\
+        <Representation id=\"audio\" codecs=\"{}\" bandwidth=\"{}\" audioSamplingRate=\"{}\">{}</Representation>\
+        </AdaptationSet></Period></MPD>\n",
+        video.duration, video.codec, video.bandwidth.max(1), video.width, video.height, base(video_path, video_ranges),
+        audio.codec, audio.bandwidth.max(1), audio.sample_rate, base(audio_path, audio_ranges))
+}
+
+async fn dash(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>,
+    Query(settings): Query<StreamQuery>) -> Result<Response, Failure> {
+    app.authorize_stream(&headers, &id, &settings).await?;
+    app.lookup(&id).await?;
+    let pair = StreamQuery { quality: settings.quality, track: Track::Video, ..Default::default() };
+    let (sources, _, selector) = app.source(&id, &pair).await?;
+    let (video, audio) = (&sources[0], &sources[1]);
+    let unavailable = || error(StatusCode::BAD_GATEWAY, "format_unavailable");
+    if video.codec.is_empty() || audio.codec.is_empty() || video.duration <= 0.0 { return Err(unavailable()); }
+    let mut ranges = Vec::new();
+    for source in [video, audio] {
+        let response = app.client.get(format!("{}&range=0-4095", source.url)).headers(source.headers.clone())
+            .send().await.map_err(|_| unavailable())?;
+        if !response.status().is_success() {
+            app.forget(&id, selector).await;
+            return Err(error(StatusCode::BAD_GATEWAY, "upstream_denied"));
+        }
+        let head = response.bytes().await.map_err(|_| unavailable())?;
+        ranges.push(index_ranges(&head).ok_or_else(unavailable)?);
+    }
+    // The file paths expire with the manifest's own ticket.
+    let expires = settings.expires.unwrap_or_else(|| unix_now() + TICKET_TTL_SECS);
+    let path = |track| app.signed_path("/stream", &id,
+        &StreamQuery { quality: settings.quality, track, ..Default::default() }, expires);
+    let body = manifest(video, audio, &path(Track::Video), &path(Track::Audio), ranges[0], ranges[1]);
+    Response::builder().header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_TYPE, "application/dash+xml").body(Body::from(body))
+        .map_err(|_| error(StatusCode::BAD_GATEWAY, "stream_failed"))
 }
 
 #[derive(Deserialize)]
@@ -304,14 +491,20 @@ async fn playlist(State(app): State<App>, headers: HeaderMap, Path(id): Path<Str
 }
 
 async fn ticket(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>,
-    Query(settings): Query<StreamQuery>) -> Result<Json<serde_json::Value>, Failure> {
+    Query(settings): Query<StreamQuery>, Query(kind): Query<TicketQuery>)
+    -> Result<Json<serde_json::Value>, Failure> {
     app.authorize(&headers).await?;
     app.lookup(&id).await?;
     if settings.audio_only && !app.audio_enabled {
         return Err(error(StatusCode::FORBIDDEN, "audio_only_disabled"));
     }
     let now = unix_now();
-    Ok(Json(json!({"path": app.ticket_path(&id, &settings, now), "expires": now + TICKET_TTL_SECS})))
+    let path = if kind.dash {
+        app.signed_path("/dash", &id, &settings, now + TICKET_TTL_SECS).replacen('?', "/manifest.mpd?", 1)
+    } else {
+        app.ticket_path(&id, &settings, now)
+    };
+    Ok(Json(json!({"path": path, "expires": now + TICKET_TTL_SECS})))
 }
 
 async fn stream(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>,
@@ -323,7 +516,8 @@ async fn stream(State(app): State<App>, headers: HeaderMap, Path(id): Path<Strin
     }
     let permit = app.permits.clone().try_acquire_owned()
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "stream_capacity"))?;
-    let (url, upstream) = resolve(&app.extractor, app.js_runtime, app.player_client.as_deref(), &id, &settings).await?;
+    let (sources, index, selector) = app.source(&id, &settings).await?;
+    let (url, upstream) = (sources[index].url.clone(), sources[index].headers.clone());
     // googlevideo serves bytes only for a
     // `range=` query parameter of at most UPSTREAM_CHUNK bytes; a Range header is
     // refused. The client's range is answered by fetching those chunks in order.
@@ -357,7 +551,14 @@ async fn stream(State(app): State<App>, headers: HeaderMap, Path(id): Path<Strin
         }
     };
     // The first chunk is fetched before answering so a refusal is a clean 502.
-    let head = fetch(spans[0]).await.map_err(|_| error(StatusCode::BAD_GATEWAY, "upstream_denied"))?;
+    let head = match fetch(spans[0]).await {
+        Ok(head) => head,
+        Err(_) => {
+            // The cached URL may have expired; the next request extracts again.
+            app.forget(&id, selector).await;
+            return Err(error(StatusCode::BAD_GATEWAY, "upstream_denied"));
+        }
+    };
     let content_type = head.headers().get(header::CONTENT_TYPE).cloned()
         .unwrap_or_else(|| header::HeaderValue::from_static("video/mp4"));
     let rest = futures_util::stream::iter(spans.into_iter().skip(1)).then(fetch);
@@ -456,7 +657,7 @@ fn chunk_spans(first: u64, last: u64) -> Vec<(u64, u64)> {
 fn router(app: App) -> Router {
     Router::new().route("/health", get(health)).route("/search", get(search))
         .route("/video/{id}", get(video)).route("/playlist/{id}", get(playlist))
-        .route("/ticket/{id}", get(ticket))
+        .route("/ticket/{id}", get(ticket)).route("/dash/{id}/manifest.mpd", get(dash))
         .route("/stream/{id}", get(stream).head(|| async { StatusCode::METHOD_NOT_ALLOWED })).with_state(app)
 }
 
@@ -506,7 +707,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         permits: Arc::new(Semaphore::new(4)), requests: Arc::new(Mutex::new(VecDeque::new())),
         audio_enabled: matches!(std::env::var("MEDIA_ENABLE_AUDIO_ONLY").as_deref(), Ok("true")),
         js_runtime: js_runtime(std::env::var("MEDIA_JS_RUNTIME").ok().as_deref())?,
-        player_client: player_client(std::env::var("MEDIA_PLAYER_CLIENT").ok().as_deref())? };
+        player_client: player_client(std::env::var("MEDIA_PLAYER_CLIENT").ok().as_deref())?,
+        resolved: Arc::new(Mutex::new(HashMap::new())) };
     let bind = std::env::var("MEDIA_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, router(app)).await?;
@@ -530,7 +732,8 @@ mod tests {
             listed: Arc::new(RwLock::new(HashMap::new())), extractor: extractor.into(),
             token: TOKEN.into(), client: reqwest::Client::new(),
             permits: Arc::new(Semaphore::new(4)), requests: Arc::new(Mutex::new(VecDeque::new())),
-            audio_enabled: false, js_runtime: None, player_client: None }
+            audio_enabled: false, js_runtime: None, player_client: None,
+            resolved: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     // A stand-in extractor that prints `output` only when called with the exact
@@ -591,15 +794,83 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n[ \"$*\" = '{expected}' ] || exit 3\n\
             echo '{{\"url\":\"https://r1.googlevideo.com/videoplayback?c=TVHTML5\",\"http_headers\":{{\"User-Agent\":\"TV\",\"Cookie\":\"x\"}}}}'\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let settings: StreamQuery = serde_json::from_value(json!({})).unwrap();
-        let (url, headers) = resolve(path.to_str().unwrap(), Some("node"),
-            player_client(Some("tv_simply")).unwrap().as_deref(), "aaaaaaaaaaa", &settings).await.unwrap();
-        assert_eq!(url.host_str(), Some("r1.googlevideo.com"));
-        assert_eq!(headers.get(header::USER_AGENT).unwrap(), "TV");
-        assert!(headers.get(header::COOKIE).is_none());
-        assert!(resolve(path.to_str().unwrap(), None, None, "aaaaaaaaaaa", &settings).await.is_err());
-        for bad in ["tv simply", "web;x", "TV", "a,b"] { assert!(player_client(Some(bad)).is_err(), "{bad}"); }
+        let sources = extract(path.to_str().unwrap(), Some("node"),
+            player_client(Some("tv_simply")).unwrap().as_deref(), "aaaaaaaaaaa", selector).await.unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].url.host_str(), Some("r1.googlevideo.com"));
+        assert_eq!(sources[0].headers.get(header::USER_AGENT).unwrap(), "TV");
+        assert!(sources[0].headers.get(header::COOKIE).is_none());
+        assert!(extract(path.to_str().unwrap(), None, None, "aaaaaaaaaaa", selector).await.is_err());
+        for bad in ["tv simply", "web;x", "TV", "a,,b", ",a"] { assert!(player_client(Some(bad)).is_err(), "{bad}"); }
         assert_eq!(player_client(None), Ok(None));
+        assert_eq!(player_client(Some("tv_simply,visionos")).unwrap().as_deref(),
+            Some("youtube:player_client=tv_simply,visionos"));
+    }
+
+    // A stand-in extractor answering only the 1080p pair request for one video.
+    fn pair_extractor(name: &str) -> String {
+        let path = std::env::temp_dir().join(format!("mux-gateway-{name}-{}", std::process::id()));
+        let expected = format!("--ignore-config --no-playlist --skip-download --dump-single-json --no-warnings \
+            -f {} -- https://www.youtube.com/watch?v=aaaaaaaaaaa", Quality::P1080.adaptive_selector());
+        std::fs::write(&path, format!("#!/bin/sh\n[ \"$*\" = '{expected}' ] || exit 3\ncat <<'JSON'\n\
+            {{\"duration\":1559,\"requested_formats\":[\
+            {{\"url\":\"https://r1.googlevideo.com/v?clen=900\",\"vcodec\":\"avc1.640028\",\"acodec\":\"none\",\
+              \"width\":1920,\"height\":1080,\"tbr\":2457.1,\"http_headers\":{{\"User-Agent\":\"VP\"}}}},\
+            {{\"url\":\"https://r2.googlevideo.com/a?clen=300\",\"vcodec\":\"none\",\"acodec\":\"mp4a.40.2\",\
+              \"tbr\":129.4,\"asr\":44100}}]}}\nJSON\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_pair_resolves_once_and_each_track_names_its_own_file() {
+        let app = app(&pair_extractor("pair"), &[]);
+        let track = |track| StreamQuery { quality: Quality::P1080, track, ..Default::default() };
+        let (sources, index, _) = app.source("aaaaaaaaaaa", &track(Track::Video)).await.unwrap();
+        assert_eq!((index, sources[index].url.path(), sources[index].codec.as_str(), sources[index].height),
+            (0, "/v", "avc1.640028", 1080));
+        assert_eq!(sources[index].bandwidth, 2_457_100);
+        // The extractor is gone; the sound file must come from the cached extraction.
+        std::fs::remove_file(&*app.extractor).unwrap();
+        let (sources, index, selector) = app.source("aaaaaaaaaaa", &track(Track::Audio)).await.unwrap();
+        assert_eq!((index, sources[index].url.path(), sources[index].codec.as_str(), sources[index].sample_rate),
+            (1, "/a", "mp4a.40.2", 44100));
+        assert_eq!(sources[index].duration, 1559.0);
+        app.forget("aaaaaaaaaaa", selector).await;
+        assert!(app.source("aaaaaaaaaaa", &track(Track::Audio)).await.is_err());
+    }
+
+    #[test]
+    fn index_ranges_are_read_from_the_sidx_box() {
+        let mut head = Vec::new();
+        for (name, size) in [(b"ftyp", 24u32), (b"moov", 716), (b"sidx", 1500), (b"moof", 100)] {
+            head.extend(size.to_be_bytes());
+            head.extend(name);
+            head.resize(head.len() + size as usize - 8, 0);
+        }
+        // The index box need not be whole: its header carries its size.
+        assert_eq!(index_ranges(&head[..1024]), Some(((0, 739), (740, 2239))));
+        assert_eq!(index_ranges(&head[..700]), None);
+        assert_eq!(index_ranges(&[0, 0, 0, 4, b's', b'i', b'd', b'x']), None);
+        assert_eq!(index_ranges(&[0, 0, 0, 8, b's', b'i', b'd', b'x']), None);
+    }
+
+    #[test]
+    fn manifest_points_each_track_at_its_signed_path() {
+        let source = |codec: &str, width, height, bandwidth, sample_rate| Source {
+            url: reqwest::Url::parse("https://r1.googlevideo.com/x").unwrap(), headers: HeaderMap::new(),
+            codec: codec.into(), width, height, bandwidth, sample_rate, duration: 1559.0 };
+        let mpd = manifest(&source("avc1.640028", 1920, 1080, 2_457_100, 0), &source("mp4a.40.2", 0, 0, 129_400, 44100),
+            "/stream/a?quality=1080&track=video", "/stream/a?quality=1080&track=audio",
+            ((0, 739), (740, 2239)), ((0, 631), (632, 2000)));
+        assert!(mpd.contains("mediaPresentationDuration=\"PT1559.000S\""), "{mpd}");
+        assert!(mpd.contains("<Representation id=\"video\" codecs=\"avc1.640028\" bandwidth=\"2457100\" width=\"1920\" height=\"1080\">\
+            <BaseURL>/stream/a?quality=1080&amp;track=video</BaseURL>\
+            <SegmentBase indexRange=\"740-2239\"><Initialization range=\"0-739\"/></SegmentBase>"), "{mpd}");
+        assert!(mpd.contains("codecs=\"mp4a.40.2\" bandwidth=\"129400\" audioSamplingRate=\"44100\">\
+            <BaseURL>/stream/a?quality=1080&amp;track=audio</BaseURL><SegmentBase indexRange=\"632-2000\">"), "{mpd}");
+        assert_eq!(codec(Some("avc1.640028\"><x")), None);
+        assert_eq!(codec(Some("none")), None);
     }
 
     #[test]
@@ -704,7 +975,10 @@ mod tests {
         let (status, body) = get(&app, "/ticket/bbbbbbbbbbb?quality=720", Some(TOKEN)).await;
         assert_eq!(status, StatusCode::OK);
         let path = body["path"].as_str().unwrap();
-        assert!(path.starts_with("/stream/bbbbbbbbbbb?quality=720&audio_only=false&expires="), "{path}");
+        assert!(path.starts_with("/stream/bbbbbbbbbbb?quality=720&audio_only=false&track=muxed&expires="), "{path}");
+        let (_, body) = get(&app, "/ticket/bbbbbbbbbbb?quality=1080&dash=true", Some(TOKEN)).await;
+        let dash = body["path"].as_str().unwrap().to_owned();
+        assert!(dash.starts_with("/dash/bbbbbbbbbbb/manifest.mpd?quality=1080&audio_only=false&track=muxed&expires="), "{dash}");
         assert!(!path.contains(TOKEN));
 
         let query = |raw: &str| -> StreamQuery {
@@ -717,6 +991,9 @@ mod tests {
         assert!(!app.ticket_valid("bbbbbbbbbbb", &signed, now + TICKET_TTL_SECS + 1));
         assert!(!app.ticket_valid("bbbbbbbbbbb", &query(&path.replace("quality=720", "quality=1080")), now));
         assert!(!app.ticket_valid("bbbbbbbbbbb", &query(&path.replace("audio_only=false", "audio_only=true")), now));
+        assert!(!app.ticket_valid("bbbbbbbbbbb", &query(&path.replace("track=muxed", "track=video")), now));
+        assert_eq!(get(&app, &dash.replace("quality=1080", "quality=720"), None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(get(&app, &dash, None).await.1["error"]["code"].as_str(), Some("extractor_failed_or_restricted"));
         let forged = format!("{}{}", &path[..path.len() - 1], if path.ends_with('0') { '1' } else { '0' });
         assert!(!app.ticket_valid("bbbbbbbbbbb", &query(&forged), now));
         let other_key = App { token: "fedcba9876543210fedcba9876543210".into(), ..app.clone() };
